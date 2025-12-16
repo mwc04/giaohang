@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "438339539178",
+    "project_id": "shopfood-15523",
+    "storage_bucket": "shopfood-15523.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:438339539178:android:29bd69f2b83a6198394793",
+        "android_client_info": {
+          "package_name": "com.example.giaohang"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA30P_lY3D-ggdCuH2E-MYlR0jZfWpt-dM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
