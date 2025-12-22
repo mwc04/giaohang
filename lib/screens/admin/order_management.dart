@@ -1,7 +1,10 @@
+import 'dart:async';
+import 'dart:math'; // Thêm import này
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../database/database_helper.dart';
+import '../../database/database_firebase.dart';
 import 'package:intl/intl.dart';
 
 class OrderManagementScreen extends StatefulWidget {
@@ -11,15 +14,57 @@ class OrderManagementScreen extends StatefulWidget {
 
 class _OrderManagementScreenState extends State<OrderManagementScreen> {
   final DatabaseHelper _dbHelper = DatabaseHelper();
+  final DatabaseFirebase _dbFirebase = DatabaseFirebase();
   List<Map<String, dynamic>> _orders = [];
   bool _isLoading = true;
   String _selectedFilter = 'all';
   String _errorMessage = '';
+  bool _hasNetworkConnection = true;
+  StreamSubscription? _firebaseOrdersStream;
 
   @override
   void initState() {
     super.initState();
+    _checkNetworkConnection();
+    _setupFirebaseListener();
     _loadOrders();
+  }
+
+  @override
+  void dispose() {
+    _firebaseOrdersStream?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _checkNetworkConnection() async {
+    try {
+      _hasNetworkConnection = await _dbFirebase.checkConnection();
+      print(
+        '📶 Network status: ${_hasNetworkConnection ? 'Connected' : 'Disconnected'}',
+      );
+    } catch (e) {
+      print('❌ Error checking network: $e');
+      _hasNetworkConnection = false;
+    }
+  }
+
+  void _setupFirebaseListener() {
+    try {
+      _firebaseOrdersStream = _dbFirebase.getOrdersStream().listen(
+        (event) {
+          print('📡 Firebase orders changed, reloading...');
+          if (mounted) {
+            _loadOrders();
+          }
+        },
+        onError: (error) {
+          print('❌ Firebase listener error: $error');
+        },
+      );
+      print('✅ Firebase listener setup complete');
+    } catch (e) {
+      print('❌ Error setting up Firebase listener: $e');
+    }
   }
 
   Future<void> _loadOrders() async {
@@ -41,49 +86,114 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
       );
 
       List<Map<String, dynamic>> allOrders = [];
+      List<Map<String, dynamic>> sqliteOrders = [];
+      List<Map<String, dynamic>> firebaseOrders = [];
 
+      // 1. LUÔN LUÔN THỬ LẤY TỪ FIREBASE TRƯỚC
+      if (_hasNetworkConnection) {
+        try {
+          print("☁️ [OrderManagement] Đang tải orders từ Firebase...");
+          firebaseOrders = await _dbFirebase.getAllOrdersFromFirebase();
+          print("✅ [OrderManagement] Firebase: ${firebaseOrders.length} đơn");
+
+          // Thêm source để phân biệt
+          firebaseOrders = firebaseOrders
+              .map(
+                (order) => {
+                  ...order,
+                  'source': 'firebase',
+                  'display_id':
+                      order['maDon']?.toString() ?? order['id']?.toString(),
+                },
+              )
+              .toList();
+        } catch (firebaseError) {
+          print("⚠️ [OrderManagement] Lỗi Firebase: $firebaseError");
+          print("🔧 [OrderManagement] Tiếp tục với SQLite...");
+        }
+      } else {
+        print("📴 [OrderManagement] Không có kết nối mạng, bỏ qua Firebase");
+      }
+
+      // 2. LẤY TỪ SQLITE LOCAL
       if (authProvider.isAdmin) {
-        print("👑 [OrderManagement] Đang gọi getAllOrders() cho Admin");
-        allOrders = await _dbHelper.getAllOrders();
-        print(
-          "✅ [OrderManagement] getAllOrders() trả về: ${allOrders.length} đơn",
-        );
+        print("👑 [OrderManagement] Đang gọi getAllOrders() từ SQLite");
+        sqliteOrders = await _dbHelper.getAllOrders();
+        print("✅ [OrderManagement] SQLite: ${sqliteOrders.length} đơn");
       } else if (authProvider.isShipper) {
         final userId = await authProvider.getCurrentUserId();
         print("🚴 [OrderManagement] Shipper ID: $userId");
 
         if (userId != null) {
-          print("📋 [OrderManagement] Đang lấy đơn đã gán cho shipper...");
+          print("📋 [OrderManagement] Đang lấy đơn từ SQLite...");
           final assignedOrders = await _dbHelper.getOrdersByShipper(userId);
-          print("📦 [OrderManagement] Số đơn đã gán: ${assignedOrders.length}");
-
-          print("📋 [OrderManagement] Đang lấy đơn chưa có shipper...");
           final unassignedOrders = await _dbHelper.getUnassignedOrders();
-          print(
-            "📦 [OrderManagement] Số đơn chưa gán: ${unassignedOrders.length}",
-          );
-
-          allOrders = [
+          sqliteOrders = [
             ...assignedOrders.map((order) => {...order, 'is_assigned': true}),
             ...unassignedOrders.map(
               (order) => {...order, 'is_assigned': false},
             ),
           ];
-        } else {
-          print("❌ [OrderManagement] Shipper không có userId");
+          print(
+            "📦 [OrderManagement] SQLite shipper: ${sqliteOrders.length} đơn",
+          );
         }
       }
 
-      // Kiểm tra dữ liệu
-      if (allOrders.isEmpty) {
-        print("⚠️ [OrderManagement] Không có đơn hàng nào");
+      // Thêm source cho SQLite orders
+      sqliteOrders = sqliteOrders
+          .map(
+            (order) => {
+              ...order,
+              'source': 'sqlite',
+              'display_id':
+                  order['maDon']?.toString() ?? order['id']?.toString(),
+            },
+          )
+          .toList();
+
+      // 3. GỘP DỮ LIỆU: ƯU TIÊN FIREBASE, BỔ SUNG SQLITE
+      if (firebaseOrders.isNotEmpty) {
+        print("📱 [OrderManagement] Ưu tiên dùng dữ liệu từ Firebase");
+        allOrders = firebaseOrders;
+
+        // Bổ sung đơn từ SQLite nếu chưa có trên Firebase
+        final firebaseIds = firebaseOrders
+            .map((o) => o['maDon']?.toString() ?? o['id']?.toString())
+            .toSet();
+        for (var sqliteOrder in sqliteOrders) {
+          final sqliteId =
+              sqliteOrder['maDon']?.toString() ?? sqliteOrder['id']?.toString();
+          if (!firebaseIds.contains(sqliteId)) {
+            print("➕ [OrderManagement] Thêm đơn từ SQLite: $sqliteId");
+            allOrders.add(sqliteOrder);
+          }
+        }
       } else {
-        print(
-          "📊 [OrderManagement] Dữ liệu mẫu từ đơn đầu tiên: ${allOrders.first.keys.toList()}",
-        );
+        print("💾 [OrderManagement] Chỉ có dữ liệu từ SQLite local");
+        allOrders = sqliteOrders;
       }
 
-      // Áp dụng bộ lọc
+      // 4. KIỂM TRA DỮ LIỆU
+      if (allOrders.isEmpty) {
+        print(
+          "⚠️ [OrderManagement] Không có đơn hàng nào từ cả Firebase và SQLite",
+        );
+      } else {
+        print(
+          "📊 [OrderManagement] Tổng số đơn sau khi gộp: ${allOrders.length}",
+        );
+        // Log thông tin chi tiết cho debug - ĐÃ SỬA: dùng math.min thay vì min
+        int logCount = min(3, allOrders.length); // Sử dụng math.min
+        for (var i = 0; i < logCount; i++) {
+          final order = allOrders[i];
+          print(
+            "🔍 Đơn $i - Mã: ${order['maDon']}, Source: ${order['source']}, ID: ${order['id']}, SQLite ID: ${_getSqliteOrderId(order)}",
+          );
+        }
+      }
+
+      // 5. ÁP DỤNG BỘ LỌC
       if (_selectedFilter != 'all') {
         _orders = allOrders
             .where((order) => order['trangThai'] == _selectedFilter)
@@ -95,11 +205,11 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
         _orders = allOrders;
       }
 
-      // FIX LỖI: Tạo bản sao trước khi sắp xếp để tránh lỗi "read-only"
+      // 6. SẮP XẾP
       List<Map<String, dynamic>> ordersToSort = [..._orders];
 
-      // Sắp xếp: ưu tiên "chờ xác nhận" lên đầu
       ordersToSort.sort((a, b) {
+        // Ưu tiên "chờ xác nhận" lên đầu
         if (a['trangThai'] == 'cho_xac_nhan' &&
             b['trangThai'] != 'cho_xac_nhan')
           return -1;
@@ -109,15 +219,22 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
 
         // Sắp xếp theo ngày mới nhất
         try {
-          final dateA = DateTime.parse(a['ngayDat']?.toString() ?? '');
-          final dateB = DateTime.parse(b['ngayDat']?.toString() ?? '');
-          return dateB.compareTo(dateA);
+          String? dateAStr =
+              a['ngayDat']?.toString() ?? a['ngayTaoFirebase']?.toString();
+          String? dateBStr =
+              b['ngayDat']?.toString() ?? b['ngayTaoFirebase']?.toString();
+
+          if (dateAStr != null && dateBStr != null) {
+            final dateA = DateTime.parse(dateAStr);
+            final dateB = DateTime.parse(dateBStr);
+            return dateB.compareTo(dateA);
+          }
         } catch (e) {
-          return 0;
+          print("⚠️ [OrderManagement] Lỗi parse date: $e");
         }
+        return 0;
       });
 
-      // Gán danh sách đã sắp xếp
       _orders = ordersToSort;
 
       print("✅ [OrderManagement] Hoàn thành tải ${_orders.length} đơn hàng");
@@ -131,6 +248,288 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     setState(() {
       _isLoading = false;
     });
+  }
+
+  // Helper function để lấy Firebase order ID
+  String? _getFirebaseOrderId(Map<String, dynamic> order) {
+    // Ưu tiên lấy firebase_id, sau đó đến maDon
+    return order['firebase_id']?.toString() ?? order['maDon']?.toString();
+  }
+
+  // Helper function để lấy SQLite order ID
+  int? _getSqliteOrderId(Map<String, dynamic> order) {
+    // Nếu order có id và source là sqlite, trả về id
+    if (order['source'] == 'sqlite' && order['id'] != null) {
+      return order['id'] as int;
+    }
+
+    // Nếu từ Firebase, trả về null - sẽ tìm bằng maDon sau
+    if (order['source'] == 'firebase') {
+      return null;
+    }
+
+    // Fallback
+    if (order['id'] != null) return order['id'] as int;
+    if (order['sqlite_id'] != null) return order['sqlite_id'] as int;
+
+    return null;
+  }
+
+  // Hàm tìm SQLite ID bằng maDon
+  Future<int?> _findSqliteIdByMaDon(String maDon) async {
+    try {
+      print("🔍 [OrderManagement] Tìm SQLite ID cho maDon: $maDon");
+
+      // Cách 1: Tìm bằng searchOrders (phương thức có sẵn trong DatabaseHelper)
+      try {
+        final searchResults = await _dbHelper.searchOrders(maDon);
+        for (var order in searchResults) {
+          final orderMaDon = order['maDon']?.toString();
+          if (orderMaDon == maDon && order['id'] != null) {
+            print(
+              "✅ [OrderManagement] Tìm thấy SQLite ID: ${order['id']} cho maDon: $maDon (từ search)",
+            );
+            return order['id'] as int;
+          }
+        }
+      } catch (e) {
+        print("⚠️ [OrderManagement] Lỗi khi search: $e");
+      }
+
+      // Cách 2: Tìm trong tất cả orders (fallback)
+      final allOrders = await _dbHelper.getAllOrders();
+      for (var order in allOrders) {
+        final orderMaDon = order['maDon']?.toString();
+        if (orderMaDon == maDon && order['id'] != null) {
+          print(
+            "✅ [OrderManagement] Tìm thấy SQLite ID: ${order['id']} cho maDon: $maDon (cách 2)",
+          );
+          return order['id'] as int;
+        }
+      }
+
+      // Cách 3: Tìm bằng firebase_id
+      for (var order in allOrders) {
+        final firebaseId = order['firebase_id']?.toString();
+        if (firebaseId == maDon && order['id'] != null) {
+          print(
+            "✅ [OrderManagement] Tìm thấy SQLite ID: ${order['id']} cho firebase_id: $maDon",
+          );
+          return order['id'] as int;
+        }
+      }
+
+      print("⚠️ [OrderManagement] Không tìm thấy SQLite ID cho maDon: $maDon");
+      return null;
+    } catch (e) {
+      print("❌ [OrderManagement] Lỗi tìm SQLite ID: $e");
+      return null;
+    }
+  }
+
+  // Cập nhật trạng thái cả SQLite và Firebase
+  Future<void> _updateOrderStatusBoth(
+    dynamic orderIdentifier,
+    String newStatus,
+  ) async {
+    try {
+      print(
+        "🔄 [OrderManagement] Cập nhật trạng thái: $orderIdentifier -> $newStatus",
+      );
+
+      int? sqliteOrderId;
+      String? maDon;
+
+      // Xác định loại tham số
+      if (orderIdentifier is int) {
+        // Đã có SQLite ID
+        sqliteOrderId = orderIdentifier;
+      } else if (orderIdentifier is String) {
+        // Là maDon, cần tìm SQLite ID
+        maDon = orderIdentifier;
+        sqliteOrderId = await _findSqliteIdByMaDon(maDon!);
+
+        if (sqliteOrderId == null) {
+          _showSnackBar(
+            '❌ Không tìm thấy đơn hàng với mã: $maDon trong SQLite',
+            Colors.red,
+          );
+          return;
+        }
+      } else {
+        _showSnackBar('❌ Định dạng order identifier không hợp lệ', Colors.red);
+        return;
+      }
+
+      // 1. Lấy thông tin đơn từ SQLite
+      final order = await _dbHelper.getOrderById(sqliteOrderId!);
+      if (order == null) {
+        _showSnackBar('❌ Không tìm thấy đơn hàng trong SQLite', Colors.red);
+        return;
+      }
+
+      final orderMaDon = order['maDon']?.toString();
+
+      // 2. Cập nhật SQLite
+      try {
+        await _dbHelper.updateOrderStatus(sqliteOrderId, newStatus);
+        print("✅ [OrderManagement] Đã cập nhật SQLite ID: $sqliteOrderId");
+      } catch (sqliteError) {
+        print("⚠️ [OrderManagement] Lỗi SQLite: $sqliteError");
+        _showSnackBar('❌ Lỗi cập nhật SQLite', Colors.red);
+        return;
+      }
+
+      // 3. Cập nhật Firebase (nếu có mạng)
+      if (_hasNetworkConnection) {
+        try {
+          // Tìm firebase_id từ SQLite hoặc dùng maDon
+          final firebaseId = order['firebase_id']?.toString() ?? orderMaDon;
+          if (firebaseId != null) {
+            await _dbFirebase.updateOrderStatus(firebaseId, newStatus);
+            print("✅ [OrderManagement] Đã cập nhật Firebase: $firebaseId");
+          } else {
+            // Nếu không có firebase_id, thử đồng bộ toàn bộ đơn
+            try {
+              await _dbFirebase.syncOrderToFirebase(sqliteOrderId);
+              print("✅ [OrderManagement] Đã đồng bộ đơn lên Firebase trước");
+            } catch (syncError) {
+              print("⚠️ [OrderManagement] Lỗi đồng bộ: $syncError");
+            }
+          }
+        } catch (firebaseError) {
+          print("⚠️ [OrderManagement] Lỗi Firebase: $firebaseError");
+          _showSnackBar(
+            '✅ Đã cập nhật cục bộ, sẽ đồng bộ khi có mạng',
+            Colors.orange,
+          );
+        }
+      } else {
+        _showSnackBar(
+          '✅ Đã cập nhật cục bộ, sẽ đồng bộ khi có mạng',
+          Colors.orange,
+        );
+      }
+
+      // 4. Reload dữ liệu
+      await _loadOrders();
+
+      _showSnackBar('✅ Đã cập nhật trạng thái đơn hàng', Colors.green);
+    } catch (e) {
+      print("❌ [OrderManagement] Lỗi trong _updateOrderStatusBoth: $e");
+      _showSnackBar('❌ Lỗi cập nhật: ${e.toString()}', Colors.red);
+    }
+  }
+
+  // Gán shipper cả SQLite và Firebase
+  Future<void> _assignShipperBoth(
+    dynamic orderIdentifier,
+    dynamic shipperId,
+  ) async {
+    try {
+      print(
+        "🔄 [OrderManagement] Gán shipper: $orderIdentifier -> shipper $shipperId",
+      );
+
+      int? sqliteOrderId;
+      String? maDon;
+
+      // Xác định loại tham số
+      if (orderIdentifier is int) {
+        // Đã có SQLite ID
+        sqliteOrderId = orderIdentifier;
+      } else if (orderIdentifier is String) {
+        // Là maDon, cần tìm SQLite ID
+        maDon = orderIdentifier;
+        sqliteOrderId = await _findSqliteIdByMaDon(maDon!);
+
+        if (sqliteOrderId == null) {
+          _showSnackBar(
+            '❌ Không tìm thấy đơn hàng với mã: $maDon trong SQLite',
+            Colors.red,
+          );
+          return;
+        }
+      } else {
+        _showSnackBar('❌ Định dạng order identifier không hợp lệ', Colors.red);
+        return;
+      }
+
+      // 1. Lấy thông tin đơn từ SQLite
+      final order = await _dbHelper.getOrderById(sqliteOrderId!);
+      if (order == null) {
+        _showSnackBar('❌ Không tìm thấy đơn hàng trong SQLite', Colors.red);
+        return;
+      }
+
+      final orderMaDon = order['maDon']?.toString();
+
+      // 2. Cập nhật SQLite
+      try {
+        await _dbHelper.assignShipper(sqliteOrderId, shipperId);
+        await _dbHelper.updateOrderStatus(sqliteOrderId, 'dang_giao');
+        print("✅ [OrderManagement] Đã cập nhật SQLite");
+      } catch (sqliteError) {
+        print("⚠️ [OrderManagement] Lỗi SQLite: $sqliteError");
+        _showSnackBar('❌ Lỗi cập nhật SQLite', Colors.red);
+        return;
+      }
+
+      // 3. Cập nhật Firebase (nếu có mạng)
+      if (_hasNetworkConnection) {
+        try {
+          // Tìm firebase_id từ SQLite hoặc dùng maDon
+          final firebaseId = order['firebase_id']?.toString() ?? orderMaDon;
+          if (firebaseId != null) {
+            await _dbFirebase.assignShipperToOrder(firebaseId, shipperId);
+            print("✅ [OrderManagement] Đã cập nhật Firebase: $firebaseId");
+          } else {
+            // Nếu không có firebase_id, thử đồng bộ toàn bộ đơn
+            try {
+              await _dbFirebase.syncOrderToFirebase(sqliteOrderId);
+              print("✅ [OrderManagement] Đã đồng bộ đơn lên Firebase trước");
+            } catch (syncError) {
+              print("⚠️ [OrderManagement] Lỗi đồng bộ: $syncError");
+            }
+          }
+        } catch (firebaseError) {
+          print("⚠️ [OrderManagement] Lỗi Firebase: $firebaseError");
+          _showSnackBar(
+            '✅ Đã cập nhật cục bộ, sẽ đồng bộ khi có mạng',
+            Colors.orange,
+          );
+        }
+      } else {
+        _showSnackBar(
+          '✅ Đã cập nhật cục bộ, sẽ đồng bộ khi có mạng',
+          Colors.orange,
+        );
+      }
+
+      // 4. Reload dữ liệu
+      await _loadOrders();
+
+      _showSnackBar('✅ Đã gán shipper cho đơn hàng', Colors.green);
+    } catch (e) {
+      print("❌ [OrderManagement] Lỗi trong _assignShipperBoth: $e");
+      _showSnackBar('❌ Lỗi gán shipper: ${e.toString()}', Colors.red);
+    }
+  }
+
+  // Lấy order identifier (có thể là SQLite ID hoặc maDon)
+  dynamic _getOrderIdentifier(Map<String, dynamic> order) {
+    final sqliteId = _getSqliteOrderId(order);
+    if (sqliteId != null) {
+      return sqliteId;
+    }
+
+    // Nếu không có SQLite ID, dùng maDon
+    final maDon = order['maDon']?.toString();
+    if (maDon != null) {
+      return maDon;
+    }
+
+    return null;
   }
 
   String _getStatusText(String status) {
@@ -185,10 +584,37 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
         centerTitle: true,
         elevation: 2,
         actions: [
-          IconButton(
-            icon: Icon(Icons.refresh, color: Colors.white),
-            onPressed: _loadOrders,
-            tooltip: 'Làm mới',
+          // Nút refresh có hiển thị trạng thái mạng
+          Tooltip(
+            message: _hasNetworkConnection ? 'Đang kết nối' : 'Mất kết nối',
+            child: IconButton(
+              icon: Stack(
+                children: [
+                  Icon(Icons.refresh, color: Colors.white),
+                  if (!_hasNetworkConnection)
+                    Positioned(
+                      top: 0,
+                      right: 0,
+                      child: Container(
+                        padding: EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: Colors.red,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.wifi_off,
+                          size: 10,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              onPressed: () async {
+                await _checkNetworkConnection();
+                _loadOrders();
+              },
+            ),
           ),
         ],
       ),
@@ -248,6 +674,33 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                 ],
               ),
             ),
+
+          // Network status indicator
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            color: _hasNetworkConnection ? Colors.green[50] : Colors.orange[50],
+            child: Row(
+              children: [
+                Icon(
+                  _hasNetworkConnection ? Icons.wifi : Icons.wifi_off,
+                  size: 14,
+                  color: _hasNetworkConnection ? Colors.green : Colors.orange,
+                ),
+                SizedBox(width: 8),
+                Text(
+                  _hasNetworkConnection
+                      ? 'Đang kết nối Firebase'
+                      : 'Đang dùng dữ liệu cục bộ',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _hasNetworkConnection
+                        ? Colors.green[700]
+                        : Colors.orange[700],
+                  ),
+                ),
+              ],
+            ),
+          ),
 
           // Orders count indicator
           Container(
@@ -471,6 +924,9 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
   ) {
     final status = order['trangThai']?.toString() ?? 'unknown';
     final total = (order['thanhTien'] as num?)?.toInt() ?? 0;
+    final orderIdentifier = _getOrderIdentifier(order);
+    final sqliteId = _getSqliteOrderId(order);
+    final source = order['source'] ?? 'unknown';
 
     return Container(
       margin: EdgeInsets.only(bottom: 12),
@@ -500,15 +956,82 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Expanded(
-                      child: Text(
-                        'Đơn hàng: ${order['maDon']?.toString() ?? 'N/A'}',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 16,
-                          color: Colors.grey[800],
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Đơn hàng: ${order['maDon']?.toString() ?? 'N/A'}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 16,
+                              color: Colors.grey[800],
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          SizedBox(height: 4),
+                          // Hiển thị nguồn dữ liệu và ID
+                          Row(
+                            children: [
+                              Icon(
+                                source == 'firebase'
+                                    ? Icons.cloud
+                                    : Icons.storage,
+                                size: 12,
+                                color: source == 'firebase'
+                                    ? Colors.blue
+                                    : Colors.grey,
+                              ),
+                              SizedBox(width: 4),
+                              Text(
+                                source == 'firebase' ? 'Firebase' : 'Local',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: source == 'firebase'
+                                      ? Colors.blue
+                                      : Colors.grey,
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              if (sqliteId != null)
+                                Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.green[50],
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    'ID: $sqliteId',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      color: Colors.green[700],
+                                    ),
+                                  ),
+                                )
+                              else
+                                Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.orange[50],
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    'Firebase',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      color: Colors.orange[700],
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                     Container(
@@ -606,7 +1129,7 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
 
                 SizedBox(height: 12),
 
-                // Order info and total
+                // Order info và tổng tiền
                 Container(
                   padding: EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -637,7 +1160,7 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                 SizedBox(height: 12),
 
                 // Action buttons
-                _buildActionButtons(order, authProvider),
+                _buildActionButtons(order, authProvider, orderIdentifier),
               ],
             ),
           ),
@@ -687,9 +1210,9 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
   Widget _buildActionButtons(
     Map<String, dynamic> order,
     AuthProvider authProvider,
+    dynamic orderIdentifier,
   ) {
     final status = order['trangThai']?.toString() ?? '';
-    final orderId = order['id'];
     final actions = <Widget>[];
 
     // Xem chi tiết button
@@ -719,7 +1242,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
             child: ElevatedButton.icon(
               icon: Icon(Icons.check_circle_outline, size: 16),
               label: Text('Xác nhận', style: TextStyle(fontSize: 13)),
-              onPressed: orderId != null ? () => _confirmOrder(orderId) : null,
+              onPressed: orderIdentifier != null
+                  ? () => _confirmOrder(orderIdentifier)
+                  : () => _showSnackBar(
+                      '❌ Không thể xác định đơn hàng',
+                      Colors.red,
+                    ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.green,
                 foregroundColor: Colors.white,
@@ -735,7 +1263,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
             child: ElevatedButton.icon(
               icon: Icon(Icons.cancel_outlined, size: 16),
               label: Text('Từ chối', style: TextStyle(fontSize: 13)),
-              onPressed: orderId != null ? () => _rejectOrder(orderId) : null,
+              onPressed: orderIdentifier != null
+                  ? () => _rejectOrder(orderIdentifier)
+                  : () => _showSnackBar(
+                      '❌ Không thể xác định đơn hàng',
+                      Colors.red,
+                    ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.red,
                 foregroundColor: Colors.white,
@@ -754,7 +1287,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
             child: ElevatedButton.icon(
               icon: Icon(Icons.delivery_dining_outlined, size: 16),
               label: Text('Giao hàng', style: TextStyle(fontSize: 13)),
-              onPressed: orderId != null ? () => _startDelivery(orderId) : null,
+              onPressed: orderIdentifier != null
+                  ? () => _startDelivery(orderIdentifier)
+                  : () => _showSnackBar(
+                      '❌ Không thể xác định đơn hàng',
+                      Colors.red,
+                    ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.blue,
                 foregroundColor: Colors.white,
@@ -782,7 +1320,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
             child: ElevatedButton.icon(
               icon: Icon(Icons.add_task, size: 16),
               label: Text('Nhận đơn', style: TextStyle(fontSize: 13)),
-              onPressed: orderId != null ? () => _acceptOrder(orderId) : null,
+              onPressed: orderIdentifier != null
+                  ? () => _acceptOrder(orderIdentifier)
+                  : () => _showSnackBar(
+                      '❌ Không thể xác định đơn hàng',
+                      Colors.red,
+                    ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.green,
                 foregroundColor: Colors.white,
@@ -802,9 +1345,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
             child: ElevatedButton.icon(
               icon: Icon(Icons.task_alt_outlined, size: 16),
               label: Text('Hoàn thành', style: TextStyle(fontSize: 13)),
-              onPressed: orderId != null
-                  ? () => _completeDelivery(orderId)
-                  : null,
+              onPressed: orderIdentifier != null
+                  ? () => _completeDelivery(orderIdentifier)
+                  : () => _showSnackBar(
+                      '❌ Không thể xác định đơn hàng',
+                      Colors.red,
+                    ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.green,
                 foregroundColor: Colors.white,
@@ -827,13 +1373,24 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     AuthProvider authProvider,
   ) async {
     try {
-      final orderId = order['id'];
-      final orderItems = orderId != null
-          ? await _dbHelper.getOrderItems(orderId)
-          : [];
-      final customerInfo = orderId != null
-          ? await _dbHelper.getCustomerFromOrder(orderId)
-          : null;
+      final orderIdentifier = _getOrderIdentifier(order);
+      final sqliteId = _getSqliteOrderId(order);
+
+      List<Map<String, dynamic>> orderItems = [];
+      Map<String, dynamic>? customerInfo;
+
+      // Lấy thông tin chi tiết từ SQLite nếu có ID
+      if (sqliteId != null) {
+        orderItems = await _dbHelper.getOrderItems(sqliteId);
+        customerInfo = await _dbHelper.getCustomerFromOrder(sqliteId);
+      } else if (orderIdentifier is String) {
+        // Nếu chỉ có maDon, thử tìm SQLite ID
+        final foundId = await _findSqliteIdByMaDon(orderIdentifier);
+        if (foundId != null) {
+          orderItems = await _dbHelper.getOrderItems(foundId);
+          customerInfo = await _dbHelper.getCustomerFromOrder(foundId);
+        }
+      }
 
       await showModalBottomSheet(
         context: context,
@@ -885,36 +1442,62 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              order['maDon']?.toString() ?? 'N/A',
+                              '${order['maDon']?.toString() ?? 'N/A'}',
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
                             SizedBox(height: 4),
-                            Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _getStatusColor(
-                                  order['trangThai']?.toString() ?? '',
-                                ).withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                _getStatusText(
-                                  order['trangThai']?.toString() ?? '',
-                                ),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: _getStatusColor(
-                                    order['trangThai']?.toString() ?? '',
+                            Row(
+                              children: [
+                                Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: _getStatusColor(
+                                      order['trangThai']?.toString() ?? '',
+                                    ).withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    _getStatusText(
+                                      order['trangThai']?.toString() ?? '',
+                                    ),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: _getStatusColor(
+                                        order['trangThai']?.toString() ?? '',
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              ),
+                                SizedBox(width: 8),
+                                Icon(
+                                  order['source'] == 'firebase'
+                                      ? Icons.cloud
+                                      : Icons.storage,
+                                  size: 14,
+                                  color: order['source'] == 'firebase'
+                                      ? Colors.blue
+                                      : Colors.grey,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  order['source'] == 'firebase'
+                                      ? 'Firebase'
+                                      : 'Local',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: order['source'] == 'firebase'
+                                        ? Colors.blue
+                                        : Colors.grey,
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
@@ -1004,9 +1587,15 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                   SizedBox(height: 12),
 
                   if (orderItems.isEmpty)
-                    Text(
-                      'Không có sản phẩm',
-                      style: TextStyle(color: Colors.grey),
+                    Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        'Không có thông tin sản phẩm chi tiết',
+                        style: TextStyle(
+                          color: Colors.grey,
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
                     )
                   else
                     ...orderItems
@@ -1103,7 +1692,7 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                   SizedBox(height: 24),
 
                   // Action buttons
-                  _buildActionButtons(order, authProvider),
+                  _buildActionButtons(order, authProvider, orderIdentifier),
 
                   SizedBox(height: 8),
                 ],
@@ -1171,27 +1760,11 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     );
   }
 
-  Future<void> _confirmOrder(dynamic orderId) async {
-    if (orderId == null) {
-      _showSnackBar('❌ Không có ID đơn hàng', Colors.red);
-      return;
-    }
-
-    try {
-      await _dbHelper.updateOrderStatus(orderId, 'dang_chuan_bi');
-      _showSnackBar('✅ Đã xác nhận đơn hàng', Colors.green);
-      _loadOrders();
-    } catch (e) {
-      _showSnackBar('❌ Lỗi: $e', Colors.red);
-    }
+  Future<void> _confirmOrder(dynamic orderIdentifier) async {
+    await _updateOrderStatusBoth(orderIdentifier, 'dang_chuan_bi');
   }
 
-  Future<void> _rejectOrder(dynamic orderId) async {
-    if (orderId == null) {
-      _showSnackBar('❌ Không có ID đơn hàng', Colors.red);
-      return;
-    }
-
+  Future<void> _rejectOrder(dynamic orderIdentifier) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1216,22 +1789,11 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     );
 
     if (confirmed == true) {
-      try {
-        await _dbHelper.updateOrderStatus(orderId, 'da_huy');
-        _showSnackBar('✅ Đã từ chối đơn hàng', Colors.green);
-        _loadOrders();
-      } catch (e) {
-        _showSnackBar('❌ Lỗi: $e', Colors.red);
-      }
+      await _updateOrderStatusBoth(orderIdentifier, 'da_huy');
     }
   }
 
-  Future<void> _startDelivery(dynamic orderId) async {
-    if (orderId == null) {
-      _showSnackBar('❌ Không có ID đơn hàng', Colors.red);
-      return;
-    }
-
+  Future<void> _startDelivery(dynamic orderIdentifier) async {
     final shippers = await _dbHelper.getUsersByRole('shipper');
 
     if (shippers.isEmpty) {
@@ -1299,7 +1861,10 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
                     trailing: ElevatedButton(
                       onPressed: () async {
                         Navigator.pop(context);
-                        await _assignShipper(orderId, shipper['id']);
+                        await _assignShipperBoth(
+                          orderIdentifier,
+                          shipper['id'],
+                        );
                       },
                       child: Text('Chọn'),
                       style: ElevatedButton.styleFrom(
@@ -1318,23 +1883,7 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     );
   }
 
-  Future<void> _assignShipper(dynamic orderId, dynamic shipperId) async {
-    try {
-      await _dbHelper.assignShipper(orderId, shipperId);
-      await _dbHelper.updateOrderStatus(orderId, 'dang_giao');
-      _showSnackBar('✅ Đã gán shipper và bắt đầu giao hàng', Colors.green);
-      _loadOrders();
-    } catch (e) {
-      _showSnackBar('❌ Lỗi: $e', Colors.red);
-    }
-  }
-
-  Future<void> _acceptOrder(dynamic orderId) async {
-    if (orderId == null) {
-      _showSnackBar('❌ Không có ID đơn hàng', Colors.red);
-      return;
-    }
-
+  Future<void> _acceptOrder(dynamic orderIdentifier) async {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     final userId = await authProvider.getCurrentUserId();
 
@@ -1364,29 +1913,12 @@ class _OrderManagementScreenState extends State<OrderManagementScreen> {
     );
 
     if (confirmed == true) {
-      try {
-        await _dbHelper.assignShipper(orderId, userId);
-        _showSnackBar('✅ Đã nhận đơn hàng thành công', Colors.green);
-        _loadOrders();
-      } catch (e) {
-        _showSnackBar('❌ Lỗi: $e', Colors.red);
-      }
+      await _assignShipperBoth(orderIdentifier, userId);
     }
   }
 
-  Future<void> _completeDelivery(dynamic orderId) async {
-    if (orderId == null) {
-      _showSnackBar('❌ Không có ID đơn hàng', Colors.red);
-      return;
-    }
-
-    try {
-      await _dbHelper.updateOrderStatus(orderId, 'da_giao');
-      _showSnackBar('✅ Đã hoàn thành giao hàng', Colors.green);
-      _loadOrders();
-    } catch (e) {
-      _showSnackBar('❌ Lỗi: $e', Colors.red);
-    }
+  Future<void> _completeDelivery(dynamic orderIdentifier) async {
+    await _updateOrderStatusBoth(orderIdentifier, 'da_giao');
   }
 
   void _showSnackBar(String message, Color color) {

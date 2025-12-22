@@ -57,11 +57,11 @@ dependencies:
   flutter_map: ^5.0.0
   latlong2: ^0.9.0
   dio: ^5.0.0
-  firebase_database: ^10.0.0  # Cho realtime tracking
+  firebase_database: ^10.0.0 
   flutter_map_marker_cluster: ^1.0.0
   firebase_core: ^2.32.0
   firebase_auth: ^4.16.0
-  cloud_firestore: ^4.15.0       # HTTP client mạnh mẽ cho Nominatim
+  cloud_firestore: ^4.15.0    
 
 
 dev_dependencies:

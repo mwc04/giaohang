@@ -6,12 +6,12 @@ import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:firebase_database/firebase_database.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../providers/location_provider.dart';
 import '../../services/nominatim_service.dart';
 import '../../services/osrm_service.dart';
 import '../../database/database_helper.dart';
-import '../../models/address_model.dart';
 import '../../widgets/map_widget.dart';
 
 class DeliveryTrackingScreen extends StatefulWidget {
@@ -19,6 +19,7 @@ class DeliveryTrackingScreen extends StatefulWidget {
   final int? shipperId;
   final String? userId;
   final Map<String, dynamic>? orderData;
+  final String userType; // 'khach_hang' hoặc 'shipper'
 
   const DeliveryTrackingScreen({
     Key? key,
@@ -26,15 +27,16 @@ class DeliveryTrackingScreen extends StatefulWidget {
     this.shipperId,
     this.userId,
     this.orderData,
+    this.userType = 'khach_hang',
   }) : super(key: key);
 
   @override
   _DeliveryTrackingScreenState createState() => _DeliveryTrackingScreenState();
 }
 
-class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
+class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen>
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   // Services
-  late LocationProvider _locationProvider;
   late DatabaseHelper _dbHelper;
   late OSRMService _osrmService;
   late NominatimService _nominatimService;
@@ -62,8 +64,12 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
   String _customerName = '';
   String _customerPhone = '';
   String _customerAddress = '';
-  String? _firebaseShipperId;
   String? _shipperName = '';
+  int? _assignedShipperId;
+
+  // Firebase keys
+  String _orderKey = '';
+  String _shipperKey = '';
 
   // UI states
   bool _isLoading = true;
@@ -73,494 +79,278 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
   bool _hasLocationPermission = false;
   bool _usingFallbackData = false;
 
+  // Timer
   Timer? _locationUpdateTimer;
-  Timer? _sqliteSyncTimer;
+  Timer? _fallbackTimer;
 
   // Colors
-  final Color _primaryColor = Color(0xFFE53935);
-  final Color _secondaryColor = Colors.blue[700]!;
-  final Color _accentColor = Colors.orange[700]!;
+  final Color _primaryColor = const Color(0xFFE53935);
+  final Color _secondaryColor = Colors.blue;
+  final Color _accentColor = Colors.orange;
   final Color _pathColor = Colors.blue[400]!;
+
+  // Animation
+  late AnimationController _pulseController;
+  late Animation<double> _pulseAnimation;
+
+  // Getter phân quyền
+  bool get _isCustomer => widget.userType == 'khach_hang';
+  bool get _isShipperUser => widget.userType == 'shipper';
 
   @override
   void initState() {
     super.initState();
-    _locationProvider = Provider.of<LocationProvider>(context, listen: false);
+    WidgetsBinding.instance.addObserver(this);
+
+    // Khởi tạo animation
+    _pulseController = AnimationController(
+      duration: const Duration(seconds: 2),
+      vsync: this,
+    );
+
+    _pulseAnimation = Tween<double>(begin: 0.7, end: 1.0).animate(
+      CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
+    );
+
+    // Khởi tạo services
     _dbHelper = DatabaseHelper();
     _osrmService = OSRMService();
     _nominatimService = NominatimService();
 
-    _isShipperView = widget.shipperId != null;
+    // Xác định view dựa trên userType
+    _isShipperView = widget.userType == 'shipper' && widget.shipperId != null;
+
+    // Tạo keys
+    _orderKey = widget.orderId.toString();
+    _shipperKey = widget.shipperId?.toString() ?? '';
+
+    debugPrint('🚀 KHỞI TẠO TRACKING SCREEN');
+    debugPrint('📦 Order ID: ${widget.orderId}');
+    debugPrint('👤 User Type: ${widget.userType}');
+    debugPrint('🚴 Shipper View: $_isShipperView');
+    debugPrint('🔑 Shipper Key: $_shipperKey');
 
     // Khởi tạo tracking
     _initializeTracking();
+
+    // Tự động start tracking nếu là shipper
+    if (_isShipperUser) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _checkAndAutoStartTracking();
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    debugPrint('📱 App Lifecycle: $state');
+
+    switch (state) {
+      case AppLifecycleState.paused:
+        if (_isTracking) {
+          debugPrint('⏸️ App paused - dừng tracking');
+          _locationUpdateTimer?.cancel();
+        }
+        break;
+      case AppLifecycleState.resumed:
+        if (_isTracking) {
+          debugPrint('▶️ App resumed - tiếp tục tracking');
+          _startLocationPolling();
+        }
+        break;
+      default:
+        break;
+    }
   }
 
   @override
   void dispose() {
-    // Hủy các subscription để tránh memory leak
+    WidgetsBinding.instance.removeObserver(this);
+    debugPrint('🧹 Cleaning up tracking screen...');
+
+    // Hủy tất cả listeners và timers
     _shipperLocationSubscription?.cancel();
     _orderStatusSubscription?.cancel();
     _locationUpdateTimer?.cancel();
-    _sqliteSyncTimer?.cancel();
+    _fallbackTimer?.cancel();
+    _pulseController.dispose();
 
-    // Nếu là shipper, chuyển sang offline khi rời màn hình
-    if (_isShipperView && widget.shipperId != null) {
+    // Đặt shipper offline khi thoát
+    if (_isShipperView && _shipperKey.isNotEmpty && _isFirebaseConnected) {
       _setShipperOffline();
+    }
+
+    // Dừng tracking nếu đang chạy
+    if (_isTracking) {
+      _stopRealtimeTracking();
     }
 
     super.dispose();
   }
 
+  // ============ KHỞI TẠO ============
+
   Future<void> _initializeTracking() async {
     try {
       setState(() => _isLoading = true);
+      debugPrint('📋 Bắt đầu khởi tạo tracking...');
 
-      // 1. Kiểm tra và xin quyền vị trí (nếu là shipper)
-      if (_isShipperView) {
-        await _checkLocationPermission();
-      }
-
-      // 2. Lấy thông tin đơn hàng từ SQLite
+      // 1. Load thông tin đơn hàng
       await _loadOrderInfo();
 
-      // 3. Lấy địa chỉ và tính toán đường đi
+      // 2. Load vị trí và tính toán đường đi
       await _loadLocationsAndRoute();
 
-      // 4. Tải dữ liệu shipper từ SQLite (fallback đầu tiên)
-      await _loadShipperDataFromSQLite();
-
-      // 5. Thử kết nối Firebase Realtime
-      await _tryConnectToFirebase();
-
-      // 6. Bắt đầu tracking nếu đơn đang giao
-      if (_orderStatus == 'dang_giao') {
-        _startTracking();
+      // 3. Kiểm tra và yêu cầu quyền vị trí nếu là shipper
+      if (_isShipperView) {
+        await _checkAndRequestLocationPermission();
       }
 
-      setState(() => _isLoading = false);
-    } catch (e) {
-      print('❌ Lỗi khởi tạo tracking: $e');
-      _showError('Không thể tải thông tin tracking: $e');
+      // 4. Load lịch sử tracking từ SQLite
+      await _loadShipperDataFromSQLite();
 
-      // Vẫn hiển thị màn hình với dữ liệu đã có
-      setState(() => _isLoading = false);
-    }
-  }
-
-  // ============ FIREBASE METHODS ============
-
-  Future<void> _tryConnectToFirebase() async {
-    try {
-      // Test kết nối Firebase
-      await _firebaseRef
-          .child('.info/connected')
-          .get()
-          .timeout(
-            Duration(seconds: 5),
-            onTimeout: () {
-              throw TimeoutException('Firebase connection timeout');
-            },
-          );
-
-      // Thử kết nối
-      await _connectToFirebaseRealtime();
-
-      setState(() {
-        _isFirebaseConnected = true;
-        _usingFallbackData = false;
-      });
-
-      print('✅ Đã kết nối Firebase realtime');
-    } catch (e) {
-      print('⚠️ Không thể kết nối Firebase: $e');
-      print('📌 Sử dụng dữ liệu từ SQLite');
-
-      // Sử dụng fallback từ SQLite
-      await _setupSQLiteFallback();
-
-      setState(() {
-        _isFirebaseConnected = false;
-        _usingFallbackData = true;
-      });
-    }
-  }
-
-  Future<void> _connectToFirebaseRealtime() async {
-    try {
-      // 1. Lấy shipperId từ Firebase (nếu có)
-      _firebaseShipperId = await _getShipperIdFromFirebase();
-
-      if (_firebaseShipperId != null) {
-        // 2. Lắng nghe vị trí SHIPPER realtime
-        _shipperLocationSubscription = _firebaseRef
-            .child('shippers/$_firebaseShipperId/location')
-            .onValue
-            .listen((event) {
-              final data = event.snapshot.value as Map?;
-              if (data != null && mounted) {
-                final newLocation = LatLng(
-                  (data['lat'] ?? 0).toDouble(),
-                  (data['lng'] ?? 0).toDouble(),
-                );
-
-                setState(() {
-                  _shipperLocation = newLocation;
-                  _shipperPath.add(newLocation);
-                  _updateETA();
-                });
-
-                // Lưu vào SQLite để backup
-                _saveLocationToSQLite(newLocation);
-              }
-            });
-
-        // 3. Lắng nghe trạng thái ĐƠN HÀNG realtime
-        _orderStatusSubscription = _firebaseRef
-            .child('orders/${widget.orderId}')
-            .onValue
-            .listen((event) {
-              final data = event.snapshot.value as Map?;
-              if (data != null && mounted) {
-                final newStatus = data['status'] as String?;
-                if (newStatus != null && newStatus != _orderStatus) {
-                  setState(() => _orderStatus = newStatus);
-                  _showStatusNotification(newStatus);
-
-                  // Cập nhật SQLite
-                  _dbHelper.updateOrderStatus(widget.orderId, newStatus);
-                }
-              }
-            });
-
-        print('🎯 Đang lắng nghe shipper: $_firebaseShipperId');
+      // 5. Kết nối Firebase nếu cần
+      if (await _shouldConnectToFirebase()) {
+        debugPrint('🌐 Đang kết nối Firebase...');
+        await _tryConnectToFirebase();
       } else {
-        print('ℹ️ Không tìm thấy shipperId trên Firebase');
-        print('📌 Sử dụng shipperId từ SQLite: ${widget.shipperId}');
-      }
-    } catch (e) {
-      print('❌ Lỗi lắng nghe Firebase: $e');
-      throw e;
-    }
-  }
-
-  Future<void> _saveLocationToSQLite(LatLng location) async {
-    try {
-      if (widget.shipperId != null) {
-        await _dbHelper.addTrackingLocation(
-          orderId: widget.orderId,
-          shipperId: widget.shipperId!,
-          latitude: location.latitude,
-          longitude: location.longitude,
-        );
-      }
-    } catch (e) {
-      print('❌ Lỗi lưu location vào SQLite: $e');
-    }
-  }
-
-  Future<String?> _getShipperIdFromFirebase() async {
-    try {
-      // Cách 1: Tìm từ node order_shipper
-      final snapshot = await _firebaseRef
-          .child('order_shipper/${widget.orderId}')
-          .get();
-
-      if (snapshot.exists) {
-        return snapshot.value as String;
+        debugPrint('ℹ️ Sử dụng chế độ offline');
+        await _setupOfflineMode();
       }
 
-      // Cách 2: Dùng shipperId từ widget (nếu là shipper view)
-      if (_isShipperView && widget.shipperId != null) {
-        return widget.shipperId.toString();
-      }
+      setState(() => _isLoading = false);
+      debugPrint('✅ Khởi tạo thành công');
+    } catch (e, stackTrace) {
+      debugPrint('❌ Lỗi khởi tạo: $e');
+      debugPrint('📌 Stack trace: $stackTrace');
 
-      return null;
-    } catch (e) {
-      print('⚠️ Lỗi lấy shipperId từ Firebase: $e');
-      return null;
-    }
-  }
-
-  // ============ SQLITE FALLBACK METHODS ============
-
-  Future<void> _setupSQLiteFallback() async {
-    try {
-      // 1. Tải lịch sử tracking từ SQLite
-      await _loadShipperDataFromSQLite();
-
-      // 2. Nếu là shipper, thiết lập sync định kỳ
-      if (_isShipperView && widget.shipperId != null) {
-        // Đồng bộ vị trí định kỳ vào SQLite
-        _sqliteSyncTimer = Timer.periodic(Duration(seconds: 15), (_) async {
-          await _syncLocationToSQLite();
-        });
-      }
-
-      // 3. Nếu là khách hàng, lắng nghe thay đổi từ SQLite
-      if (!_isShipperView) {
-        _setupSQLiteListener();
-      }
-
-      print('📁 Đã thiết lập SQLite fallback tracking');
-    } catch (e) {
-      print('❌ Lỗi thiết lập SQLite fallback: $e');
-    }
-  }
-
-  Future<void> _loadShipperDataFromSQLite() async {
-    try {
-      // Lấy tracking history từ SQLite
-      final trackingHistory = await _dbHelper.getTrackingLocations(
-        widget.orderId,
+      _showError(
+        'Không thể tải thông tin tracking: ${e.toString().split('\n').first}',
       );
 
-      if (trackingHistory.isNotEmpty) {
-        // Lấy vị trí mới nhất
-        final latest = trackingHistory.last;
-        final location = LatLng(
-          latest['latitude'] as double,
-          latest['longitude'] as double,
-        );
-
-        setState(() {
-          _shipperLocation = location;
-          // Xây dựng path từ lịch sử
-          _shipperPath = trackingHistory
-              .map(
-                (item) => LatLng(
-                  item['latitude'] as double,
-                  item['longitude'] as double,
-                ),
-              )
-              .toList();
-        });
-
-        print('📊 Đã tải ${trackingHistory.length} điểm tracking từ SQLite');
-      }
-
-      // Lấy thông tin shipper từ SQLite
-      if (widget.shipperId != null) {
-        final shipper = await _dbHelper.getUserById(widget.shipperId!);
-        if (shipper != null) {
-          _shipperName = shipper['ten'];
-        }
-      }
-    } catch (e) {
-      print('❌ Lỗi tải dữ liệu từ SQLite: $e');
+      await _setupFallbackMode();
+      setState(() => _isLoading = false);
     }
   }
 
-  Future<void> _syncLocationToSQLite() async {
-    if (!_isTracking || widget.shipperId == null) return;
+  // ============ KIỂM TRA VÀ TỰ ĐỘNG START TRACKING ============
 
-    try {
-      if (_hasLocationPermission) {
-        final position = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.medium,
-        );
+  Future<void> _checkAndAutoStartTracking() async {
+    await Future.delayed(const Duration(seconds: 3));
 
-        final location = LatLng(position.latitude, position.longitude);
+    if (!mounted) return;
 
-        await _dbHelper.addTrackingLocation(
-          orderId: widget.orderId,
-          shipperId: widget.shipperId!,
-          latitude: location.latitude,
-          longitude: location.longitude,
-        );
+    debugPrint('🔍 Kiểm tra điều kiện auto-start tracking:');
+    debugPrint('  - Is shipper user: $_isShipperUser');
+    debugPrint('  - Order status: $_orderStatus');
+    debugPrint('  - Is tracking: $_isTracking');
+    debugPrint('  - Has location permission: $_hasLocationPermission');
+    debugPrint('  - Shipper ID: ${widget.shipperId}');
 
-        setState(() {
-          _shipperLocation = location;
-          _shipperPath.add(location);
-          _updateETA();
-        });
+    // Điều kiện để auto-start tracking
+    if (_isShipperUser &&
+        _orderStatus == 'dang_giao' &&
+        !_isTracking &&
+        _hasLocationPermission &&
+        widget.shipperId != null) {
+      debugPrint('🚀 TỰ ĐỘNG bắt đầu tracking cho shipper!');
+      _startRealtimeTracking();
 
-        print('💾 Đã lưu vị trí vào SQLite: $location');
-      }
-    } catch (e) {
-      print('❌ Lỗi sync location vào SQLite: $e');
+      _showSnackBar('Đã tự động bắt đầu tracking vị trí', _secondaryColor);
     }
   }
 
-  void _setupSQLiteListener() {
-    // Kiểm tra định kỳ thay đổi trong SQLite
-    Timer.periodic(Duration(seconds: 10), (_) async {
-      if (mounted) {
-        await _loadShipperDataFromSQLite();
-      }
-    });
-  }
-
-  // ============ SHIPPER TRACKING METHODS ============
-
-  Future<void> _checkLocationPermission() async {
-    try {
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        _showError('Vui lòng bật dịch vụ vị trí');
-        return;
-      }
-
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied) {
-          _showError('Quyền truy cập vị trí bị từ chối');
-          return;
-        }
-      }
-
-      if (permission == LocationPermission.deniedForever) {
-        _showError('Quyền truy cập vị trí bị từ chối vĩnh viễn');
-        return;
-      }
-
-      setState(() => _hasLocationPermission = true);
-    } catch (e) {
-      print('❌ Lỗi quyền vị trí: $e');
-      _showError('Lỗi kiểm tra quyền vị trí: $e');
-    }
-  }
-
-  void _startTracking() {
-    if (_isTracking) return;
-
-    _isTracking = true;
-
-    if (_isShipperView && widget.shipperId != null && _hasLocationPermission) {
-      // 1. Nếu có Firebase, cập nhật trạng thái online
-      if (_isFirebaseConnected) {
-        _updateShipperStatusOnline();
-      }
-
-      // 2. Bắt đầu cập nhật vị trí định kỳ
-      _locationUpdateTimer = Timer.periodic(Duration(seconds: 10), (
-        timer,
-      ) async {
-        if (!_isTracking || !mounted) {
-          timer.cancel();
-          return;
-        }
-
-        await _updateShipperLocation();
-      });
-
-      // 3. Cập nhật UI
-      setState(() {});
-
-      print('🚴 Shipper bắt đầu tracking đơn #${widget.orderId}');
-    }
-  }
-
-  Future<void> _updateShipperLocation() async {
-    try {
-      // Lấy vị trí hiện tại
-      final position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.medium,
-      );
-
-      final currentLocation = LatLng(position.latitude, position.longitude);
-
-      // 1. Nếu có Firebase, cập nhật lên Firebase
-      if (_isFirebaseConnected) {
-        await _firebaseRef.child('shippers/${widget.shipperId}').update({
-          'location': {
-            'lat': currentLocation.latitude,
-            'lng': currentLocation.longitude,
-            'timestamp': ServerValue.timestamp,
-          },
-          'status': 'online',
-          'currentOrder': widget.orderId.toString(),
-          'lastUpdate': ServerValue.timestamp,
-        });
-      }
-
-      // 2. LUÔN lưu vào SQLite (cho cả online và offline)
-      await _dbHelper.addTrackingLocation(
-        orderId: widget.orderId,
-        shipperId: widget.shipperId!,
-        latitude: currentLocation.latitude,
-        longitude: currentLocation.longitude,
-      );
-
-      // 3. Cập nhật UI
-      if (mounted) {
-        setState(() {
-          _shipperLocation = currentLocation;
-          _shipperPath.add(currentLocation);
-          _updateETA();
-        });
-      }
-    } catch (e) {
-      print('❌ Lỗi cập nhật vị trí shipper: $e');
-    }
-  }
-
-  Future<void> _updateShipperStatusOnline() async {
-    try {
-      await _firebaseRef.child('shippers/${widget.shipperId}').update({
-        'status': 'online',
-        'name': _shipperName,
-        'currentOrder': widget.orderId.toString(),
-      });
-    } catch (e) {
-      print('❌ Lỗi cập nhật trạng thái online: $e');
-    }
-  }
-
-  Future<void> _setShipperOffline() async {
-    try {
-      if (_isFirebaseConnected) {
-        await _firebaseRef
-            .child('shippers/${widget.shipperId}/status')
-            .set('offline');
-      }
-      print('📴 Shipper chuyển sang offline');
-    } catch (e) {
-      print('❌ Lỗi set shipper offline: $e');
-    }
-  }
-
-  void _stopTracking() {
-    _isTracking = false;
-    _locationUpdateTimer?.cancel();
-    setState(() {});
-  }
-
-  // ============ LOAD DATA METHODS ============
+  // ============ LOAD DATA ============
 
   Future<void> _loadOrderInfo() async {
-    final order = await _dbHelper.getOrderById(widget.orderId);
-    if (order == null) {
-      throw Exception('Không tìm thấy đơn hàng #${widget.orderId}');
-    }
+    try {
+      final order = await _dbHelper.getOrderById(widget.orderId);
+      if (order == null) {
+        throw Exception('Không tìm thấy đơn hàng #${widget.orderId}');
+      }
 
-    setState(() {
-      _orderStatus = order['trangThai'] ?? '';
-      _customerName = order['tenNguoiNhan'] ?? '';
-      _customerPhone = order['soDienThoaiNhan'] ?? '';
-      _customerAddress = order['diaChiGiao'] ?? '';
-    });
+      _assignedShipperId = order['shipperId'] as int?;
+
+      setState(() {
+        _orderStatus = order['trangThai']?.toString() ?? 'cho_xac_nhan';
+        _customerName = order['tenNguoiNhan']?.toString() ?? 'Khách hàng';
+        _customerPhone = order['soDienThoaiNhan']?.toString() ?? '';
+        _customerAddress = order['diaChiGiao']?.toString() ?? '';
+      });
+
+      // Lấy tên shipper nếu có
+      if (_assignedShipperId != null) {
+        final shipper = await _dbHelper.getUserById(_assignedShipperId!);
+        _shipperName = shipper?['ten']?.toString() ?? 'Shipper';
+      } else if (widget.orderData?['shipperName'] != null) {
+        _shipperName = widget.orderData!['shipperName'].toString();
+      }
+
+      debugPrint('📄 Thông tin đơn hàng:');
+      debugPrint('  - Trạng thái: $_orderStatus');
+      debugPrint('  - Khách hàng: $_customerName');
+      debugPrint('  - Shipper ID: $_assignedShipperId');
+      debugPrint('  - Shipper Name: $_shipperName');
+    } catch (e) {
+      debugPrint('❌ Lỗi load order info: $e');
+      rethrow;
+    }
   }
 
   Future<void> _loadLocationsAndRoute() async {
-    // 1. Lấy địa chỉ khách hàng
-    final address = await _nominatimService.getOrderAddress(widget.orderId);
-    if (address != null) {
-      _customerLocation = LatLng(address.latitude, address.longitude);
+    try {
+      debugPrint('📍 Đang tải vị trí...');
+
+      // 1. Vị trí cửa hàng
+      final locationProvider = Provider.of<LocationProvider>(
+        context,
+        listen: false,
+      );
+      _restaurantLocation = locationProvider.getRestaurantLocation();
+      debugPrint('🏪 Cửa hàng: $_restaurantLocation');
+
+      // 2. Vị trí khách hàng
+      final address = await _nominatimService.getOrderAddress(widget.orderId);
+      if (address != null) {
+        _customerLocation = LatLng(address.latitude, address.longitude);
+        debugPrint('👤 Khách hàng: $_customerLocation');
+      } else if (widget.orderData?['customerLat'] != null &&
+          widget.orderData?['customerLng'] != null) {
+        // Fallback: dùng từ orderData
+        _customerLocation = LatLng(
+          (widget.orderData!['customerLat'] as num).toDouble(),
+          (widget.orderData!['customerLng'] as num).toDouble(),
+        );
+        debugPrint('📍 Khách hàng từ orderData: $_customerLocation');
+      } else {
+        // Fallback cuối cùng
+        _customerLocation = _restaurantLocation != null
+            ? LatLng(
+                _restaurantLocation!.latitude + 0.01,
+                _restaurantLocation!.longitude + 0.01,
+              )
+            : const LatLng(21.0385, 105.8642);
+        debugPrint('⚠️ Dùng vị trí mặc định: $_customerLocation');
+      }
+
+      // 3. Tính toán đường đi
+      if (_restaurantLocation != null && _customerLocation != null) {
+        await _calculateRouteAndETA();
+      }
+    } catch (e) {
+      debugPrint('❌ Lỗi load locations: $e');
+      _restaurantLocation = const LatLng(21.0285, 105.8542);
+      _customerLocation = const LatLng(21.0385, 105.8642);
+      await _calculateRouteAndETA();
     }
-
-    // 2. Lấy vị trí cửa hàng
-    _restaurantLocation = _nominatimService.getRestaurantLocation();
-
-    // 3. Tính toán đường đi
-    await _calculateRouteAndETA();
   }
 
   Future<void> _calculateRouteAndETA() async {
     if (_restaurantLocation == null || _customerLocation == null) return;
 
     try {
+      debugPrint('🗺️ Đang tính toán đường đi...');
+
       final route = await _osrmService.getRoute(
         _restaurantLocation!,
         _customerLocation!,
@@ -577,25 +367,628 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
         _estimatedMinutes = (routeDetails['duration_min'] ?? 0).toInt();
         _updateETA();
       });
+
+      debugPrint('📏 Khoảng cách: ${_estimatedDistance}m');
+      debugPrint('⏱️ Thời gian: $_estimatedMinutes phút');
     } catch (e) {
-      print('❌ Lỗi tính toán ETA: $e');
-      // Fallback calculation
-      if (_restaurantLocation != null && _customerLocation != null) {
-        final distance = _calculateHaversineDistance(
-          _restaurantLocation!.latitude,
-          _restaurantLocation!.longitude,
-          _customerLocation!.latitude,
-          _customerLocation!.longitude,
+      debugPrint('⚠️ Lỗi tính route: $e');
+      final distance = _calculateHaversineDistance(
+        _restaurantLocation!.latitude,
+        _restaurantLocation!.longitude,
+        _customerLocation!.latitude,
+        _customerLocation!.longitude,
+      );
+
+      setState(() {
+        _estimatedDistance = distance;
+        _estimatedMinutes = (distance / 200).ceil();
+        _updateETA();
+      });
+    }
+  }
+
+  Future<void> _loadShipperDataFromSQLite() async {
+    try {
+      final trackingHistory = await _dbHelper.getTrackingLocations(
+        widget.orderId,
+      );
+
+      if (trackingHistory.isNotEmpty) {
+        final latest = trackingHistory.last;
+        final location = LatLng(
+          latest['latitude'] as double,
+          latest['longitude'] as double,
         );
 
         setState(() {
-          _estimatedDistance = distance;
-          _estimatedMinutes = (distance / 200).ceil(); // 5.5m/s
-          _updateETA();
+          _shipperLocation = location;
+          _shipperPath = trackingHistory
+              .map(
+                (item) => LatLng(
+                  item['latitude'] as double,
+                  item['longitude'] as double,
+                ),
+              )
+              .toList();
         });
+
+        debugPrint(
+          '📊 Loaded ${trackingHistory.length} tracking points from SQLite',
+        );
+        debugPrint('📍 Latest shipper location: $_shipperLocation');
+      }
+    } catch (e) {
+      debugPrint('⚠️ Lỗi load SQLite data: $e');
+    }
+  }
+
+  // ============ LOCATION PERMISSION ============
+
+  Future<void> _checkAndRequestLocationPermission() async {
+    try {
+      debugPrint('🔍 Kiểm tra quyền vị trí...');
+
+      // Kiểm tra dịch vụ location
+      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) {
+        debugPrint('⚠️ Dịch vụ location chưa bật');
+        final enabled = await Geolocator.openLocationSettings();
+        if (!enabled) {
+          _showError('Vui lòng bật dịch vụ vị trí');
+          return;
+        }
+      }
+
+      // Kiểm tra quyền
+      LocationPermission permission = await Geolocator.checkPermission();
+      debugPrint('🔑 Quyền hiện tại: $permission');
+
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        debugPrint('🔑 Quyền sau khi yêu cầu: $permission');
+
+        if (permission == LocationPermission.denied) {
+          _showError('Quyền truy cập vị trí bị từ chối');
+          return;
+        }
+      }
+
+      if (permission == LocationPermission.deniedForever) {
+        _showError(
+          'Quyền truy cập vị trí bị từ chối vĩnh viễn. Vui lòng cấp quyền trong cài đặt.',
+        );
+        await Geolocator.openAppSettings();
+        return;
+      }
+
+      // Test lấy vị trí
+      try {
+        Position testPosition = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.best,
+          timeLimit: const Duration(seconds: 5),
+        );
+
+        debugPrint(
+          '📍 Test location thành công: ${testPosition.latitude}, ${testPosition.longitude}',
+        );
+
+        setState(() => _hasLocationPermission = true);
+
+        // Lưu vị trí hiện tại nếu là shipper
+        if (_isShipperUser) {
+          final location = LatLng(
+            testPosition.latitude,
+            testPosition.longitude,
+          );
+          _shipperLocation = location;
+          _shipperPath.add(location);
+
+          // Lưu vào SQLite
+          await _saveLocationToSQLite(location);
+        }
+      } catch (e) {
+        debugPrint('⚠️ Test location thất bại: $e');
+        _showError('Không thể lấy vị trí: ${e.toString().split('\n').first}');
+      }
+    } catch (e) {
+      debugPrint('❌ Lỗi kiểm tra quyền: $e');
+      _showError('Lỗi kiểm tra quyền vị trí');
+    }
+  }
+
+  // ============ FIREBASE METHODS ============
+
+  Future<bool> _shouldConnectToFirebase() async {
+    if (_orderStatus != 'dang_giao') {
+      debugPrint('ℹ️ Đơn chưa giao - Bỏ qua Firebase');
+      return false;
+    }
+
+    if (_isShipperView && widget.shipperId != null) {
+      return true;
+    }
+
+    if (_assignedShipperId != null) {
+      return true;
+    }
+
+    return false;
+  }
+
+  Future<void> _tryConnectToFirebase() async {
+    try {
+      debugPrint('🔌 Đang test kết nối Firebase...');
+
+      // Test connection
+      await _firebaseRef
+          .child('connection_test')
+          .set({'test': DateTime.now().millisecondsSinceEpoch})
+          .timeout(const Duration(seconds: 3));
+
+      await _setupFirebaseListeners();
+
+      setState(() {
+        _isFirebaseConnected = true;
+        _usingFallbackData = false;
+      });
+
+      debugPrint('✅ Kết nối Firebase thành công');
+
+      // Set shipper online nếu là shipper
+      if (_isShipperView && _shipperKey.isNotEmpty) {
+        await _updateShipperStatusOnline();
+      }
+    } catch (e) {
+      debugPrint('⚠️ Không thể kết nối Firebase: $e');
+      await _setupOfflineMode();
+      setState(() {
+        _isFirebaseConnected = false;
+        _usingFallbackData = true;
+      });
+    }
+  }
+
+  Future<void> _setupFirebaseListeners() async {
+    try {
+      debugPrint('👂 Đang thiết lập Firebase listeners...');
+
+      // 1. Lắng nghe thay đổi trạng thái đơn hàng
+      if (_orderKey.isNotEmpty) {
+        _orderStatusSubscription = _firebaseRef
+            .child('orders')
+            .child(_orderKey)
+            .onValue
+            .listen(
+              (event) {
+                final data = event.snapshot.value;
+                if (data != null && data is Map && mounted) {
+                  final newStatus = data['status']?.toString();
+                  if (newStatus != null && newStatus != _orderStatus) {
+                    debugPrint('🔄 Trạng thái đơn thay đổi: $newStatus');
+                    setState(() => _orderStatus = newStatus);
+                    _showStatusNotification(newStatus);
+
+                    _dbHelper.updateOrderStatus(widget.orderId, newStatus);
+                  }
+                }
+              },
+              onError: (error) {
+                debugPrint('❌ Lỗi order listener: $error');
+              },
+            );
+      }
+
+      // 2. Lắng nghe vị trí shipper (chỉ cho khách hàng)
+      if (_isCustomer) {
+        final shipperIdToTrack = _getShipperIdForTracking();
+        if (shipperIdToTrack != null) {
+          debugPrint('🎯 Lắng nghe shipper: $shipperIdToTrack');
+
+          _shipperLocationSubscription = _firebaseRef
+              .child('shippers')
+              .child(shipperIdToTrack)
+              .child('location')
+              .onValue
+              .listen(
+                (event) {
+                  final data = event.snapshot.value;
+                  if (data != null && data is Map && mounted) {
+                    final lat = data['lat'];
+                    final lng = data['lng'];
+
+                    if (lat != null && lng != null) {
+                      final newLocation = LatLng(
+                        (lat is num
+                            ? lat.toDouble()
+                            : double.tryParse(lat.toString()) ?? 0.0),
+                        (lng is num
+                            ? lng.toDouble()
+                            : double.tryParse(lng.toString()) ?? 0.0),
+                      );
+
+                      debugPrint('📍 Nhận vị trí từ Firebase: $newLocation');
+
+                      setState(() {
+                        _shipperLocation = newLocation;
+                        if (_shipperPath.isEmpty ||
+                            _shipperPath.last.latitude !=
+                                newLocation.latitude ||
+                            _shipperPath.last.longitude !=
+                                newLocation.longitude) {
+                          _shipperPath.add(newLocation);
+                        }
+                        _updateETA();
+                      });
+
+                      _saveLocationToSQLite(newLocation);
+                    }
+                  }
+                },
+                onError: (error) {
+                  debugPrint('❌ Lỗi shipper listener: $error');
+                },
+              );
+        }
+      }
+
+      debugPrint('✅ Firebase listeners đã sẵn sàng');
+    } catch (e) {
+      debugPrint('❌ Lỗi thiết lập listeners: $e');
+      rethrow;
+    }
+  }
+
+  String? _getShipperIdForTracking() {
+    if (_isShipperView && widget.shipperId != null) {
+      return widget.shipperId.toString();
+    }
+
+    if (_assignedShipperId != null) {
+      return _assignedShipperId.toString();
+    }
+
+    return null;
+  }
+
+  Future<void> _updateShipperStatusOnline() async {
+    try {
+      if (_shipperKey.isEmpty) return;
+
+      await _firebaseRef.child('shippers').child(_shipperKey).update({
+        'status': 'online',
+        'name': _shipperName,
+        'currentOrder': widget.orderId.toString(),
+        'lastUpdate': ServerValue.timestamp,
+      });
+      debugPrint('🟢 Shipper online trên Firebase');
+    } catch (e) {
+      debugPrint('⚠️ Lỗi update shipper status: $e');
+    }
+  }
+
+  Future<void> _setShipperOffline() async {
+    try {
+      if (_shipperKey.isNotEmpty && _isFirebaseConnected) {
+        await _firebaseRef
+            .child('shippers')
+            .child(_shipperKey)
+            .child('status')
+            .set('offline');
+        debugPrint('📴 Shipper offline trên Firebase');
+      }
+    } catch (e) {
+      debugPrint('⚠️ Lỗi set shipper offline: $e');
+    }
+  }
+
+  // ============ REALTIME TRACKING ============
+
+  void _startRealtimeTracking() {
+    if (_isTracking) {
+      debugPrint('⚠️ Đã tracking rồi, không start lại');
+      return;
+    }
+
+    debugPrint('🚴=== BẮT ĐẦU REALTIME TRACKING ===');
+    debugPrint('📱 Is mounted: $mounted');
+    debugPrint('👤 Is shipper user: $_isShipperUser');
+    debugPrint('📍 Has location permission: $_hasLocationPermission');
+    debugPrint('📦 Order status: $_orderStatus');
+
+    if (!_isShipperUser) {
+      debugPrint('❌ Không phải shipper - không tracking');
+      return;
+    }
+
+    if (!_hasLocationPermission) {
+      debugPrint('❌ Không có quyền location');
+      _showError('Vui lòng cấp quyền vị trí để tracking');
+      return;
+    }
+
+    if (_orderStatus != 'dang_giao') {
+      debugPrint('ℹ️ Đơn không ở trạng thái đang giao: $_orderStatus');
+      return;
+    }
+
+    setState(() {
+      _isTracking = true;
+    });
+
+    // 1. Bắt đầu location polling (mỗi 1 phút)
+    _startLocationPolling();
+
+    // 2. Set shipper online trên Firebase
+    if (_isFirebaseConnected) {
+      _updateShipperStatusOnline();
+    }
+
+    // 3. Bắt đầu animation
+    _pulseController.repeat(reverse: true);
+
+    debugPrint('✅ Đã bắt đầu tracking realtime');
+    _showSnackBar('Đã bắt đầu tracking vị trí', _secondaryColor);
+  }
+
+  void _startLocationPolling() {
+    // Hủy timer cũ nếu có
+    _locationUpdateTimer?.cancel();
+
+    // 🔥 Bắt đầu timer mới: MỖI 1 PHÚT (60 giây)
+    _locationUpdateTimer = Timer.periodic(const Duration(seconds: 60), (
+      timer,
+    ) async {
+      if (!_isTracking || !mounted) {
+        debugPrint(
+          '🛑 Dừng timer - isTracking: $_isTracking, mounted: $mounted',
+        );
+        timer.cancel();
+        return;
+      }
+
+      try {
+        debugPrint('⏰ [1 PHÚT] Lấy vị trí hiện tại...');
+
+        final position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.best,
+          timeLimit: const Duration(seconds: 10),
+        );
+
+        final newLocation = LatLng(position.latitude, position.longitude);
+        debugPrint('📍 Vị trí mới: $newLocation');
+
+        // 🔥 KIỂM TRA: Chỉ update nếu di chuyển > 5 mét
+        bool shouldUpdate = _shouldUpdateLocation(newLocation);
+
+        if (shouldUpdate) {
+          // Cập nhật UI
+          setState(() {
+            _shipperLocation = newLocation;
+            _shipperPath.add(newLocation);
+            _updateETA();
+          });
+
+          // 🔥 Gửi lên Firebase
+          await _sendLocationToFirebase(newLocation);
+
+          // Lưu vào SQLite
+          await _saveLocationToSQLite(newLocation);
+
+          debugPrint('✅ Đã cập nhật và gửi vị trí lên Firebase');
+        } else {
+          debugPrint('⏭️ Bỏ qua - Di chuyển chưa đủ 5m');
+        }
+      } catch (e) {
+        debugPrint('⚠️ Lỗi lấy vị trí: $e');
+      }
+    });
+
+    debugPrint('⏰ Đã bắt đầu location polling (mỗi 1 phút)');
+  }
+
+  bool _shouldUpdateLocation(LatLng newLocation) {
+    // Nếu chưa có vị trí cũ => LUÔN cập nhật
+    if (_shipperLocation == null) {
+      debugPrint('📍 Lần đầu cập nhật vị trí');
+      return true;
+    }
+
+    // Tính khoảng cách di chuyển
+    final distance = _calculateHaversineDistance(
+      _shipperLocation!.latitude,
+      _shipperLocation!.longitude,
+      newLocation.latitude,
+      newLocation.longitude,
+    );
+
+    debugPrint('📏 Khoảng cách di chuyển: ${distance.toStringAsFixed(2)}m');
+
+    // 🔥 CHỈ CẦN 1 ĐIỀU KIỆN: Di chuyển > 5 mét
+    final shouldUpdate = distance > 5.0;
+
+    debugPrint('🔍 Điều kiện cập nhật:');
+    debugPrint(
+      '   - Di chuyển > 5m: $shouldUpdate (${distance.toStringAsFixed(2)}m)',
+    );
+    debugPrint('   => Should update: $shouldUpdate');
+
+    return shouldUpdate;
+  }
+
+  Future<void> _sendLocationToFirebase(LatLng location) async {
+    try {
+      if (_shipperKey.isEmpty) {
+        debugPrint('⚠️ Shipper key rỗng, không gửi Firebase');
+        return;
+      }
+
+      if (!_isFirebaseConnected) {
+        debugPrint('⚠️ Firebase chưa kết nối, thử kết nối lại...');
+        await _tryConnectToFirebase();
+
+        if (!_isFirebaseConnected) {
+          debugPrint('❌ Vẫn không kết nối được Firebase');
+          return;
+        }
+      }
+
+      debugPrint('🔥 Đang gửi vị trí lên Firebase...');
+      debugPrint('📍 Location: $location');
+
+      // Tạo dữ liệu gửi lên
+      final updateData = {
+        'lat': location.latitude,
+        'lng': location.longitude,
+        'timestamp': ServerValue.timestamp,
+      };
+
+      // Gửi lên Firebase
+      await _firebaseRef
+          .child('shippers')
+          .child(_shipperKey)
+          .child('location')
+          .update(updateData);
+
+      // Cập nhật thời gian lastUpdate
+      await _firebaseRef.child('shippers').child(_shipperKey).update({
+        'lastUpdate': ServerValue.timestamp,
+        'status': 'online',
+      });
+
+      debugPrint('✅ ĐÃ GỬI THÀNH CÔNG VỊ TRÍ LÊN FIREBASE');
+    } catch (e) {
+      debugPrint('❌ LỖI GỬI FIREBASE: $e');
+
+      // Đánh dấu không kết nối
+      _isFirebaseConnected = false;
+      debugPrint('🔄 Đánh dấu Firebase disconnected, sẽ thử lại lần sau');
+
+      // Lưu vào SQLite để đồng bộ sau
+      await _saveLocationToSQLite(location);
+    }
+  }
+
+  void _stopRealtimeTracking() {
+    debugPrint('🛑=== DỪNG REALTIME TRACKING ===');
+
+    setState(() {
+      _isTracking = false;
+    });
+
+    // Hủy timers
+    _locationUpdateTimer?.cancel();
+    _locationUpdateTimer = null;
+    _fallbackTimer?.cancel();
+    _fallbackTimer = null;
+
+    // Dừng animation
+    _pulseController.stop();
+
+    // Set shipper offline
+    if (_isFirebaseConnected) {
+      _setShipperOffline();
+    }
+
+    debugPrint('✅ Đã dừng tracking');
+    _showSnackBar('Đã dừng tracking vị trí', Colors.grey);
+  }
+
+  void _toggleTracking() {
+    if (_isTracking) {
+      _stopRealtimeTracking();
+    } else {
+      _startRealtimeTracking();
+    }
+  }
+
+  // ============ OFFLINE/FALLBACK MODE ============
+
+  Future<void> _setupOfflineMode() async {
+    debugPrint('📴 Thiết lập chế độ offline...');
+
+    if (_isShipperUser && _hasLocationPermission) {
+      // Fallback cho shipper: lấy vị trí mỗi 10 giây
+      _fallbackTimer = Timer.periodic(const Duration(seconds: 10), (
+        timer,
+      ) async {
+        if (!mounted || !_isShipperUser) {
+          timer.cancel();
+          return;
+        }
+
+        try {
+          final position = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.medium,
+            timeLimit: const Duration(seconds: 5),
+          );
+
+          final location = LatLng(position.latitude, position.longitude);
+
+          await _dbHelper.addTrackingLocation(
+            orderId: widget.orderId,
+            shipperId: widget.shipperId!,
+            latitude: location.latitude,
+            longitude: location.longitude,
+          );
+
+          setState(() {
+            _shipperLocation = location;
+            _shipperPath.add(location);
+            _updateETA();
+          });
+
+          debugPrint('💾 Đã lưu vị trí offline: $location');
+        } catch (e) {
+          debugPrint('⚠️ Lỗi cập nhật offline: $e');
+        }
+      });
+    }
+
+    if (_isCustomer) {
+      // Fallback cho khách hàng: refresh data mỗi 15 giây
+      _fallbackTimer = Timer.periodic(const Duration(seconds: 15), (
+        timer,
+      ) async {
+        if (mounted) {
+          await _loadShipperDataFromSQLite();
+        }
+      });
+    }
+  }
+
+  Future<void> _setupFallbackMode() async {
+    debugPrint('🔄 Thiết lập chế độ fallback...');
+
+    // Sử dụng dữ liệu mặc định
+    _restaurantLocation ??= const LatLng(21.0285, 105.8542);
+    _customerLocation ??= const LatLng(21.0385, 105.8642);
+    _shipperLocation ??= _restaurantLocation;
+
+    _updateETA();
+
+    if (_isShipperUser) {
+      // Thử lấy vị trí hiện tại
+      try {
+        final position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.low,
+          timeLimit: const Duration(seconds: 3),
+        );
+
+        final location = LatLng(position.latitude, position.longitude);
+        setState(() {
+          _shipperLocation = location;
+          _shipperPath.add(location);
+        });
+
+        await _saveLocationToSQLite(location);
+        debugPrint('📍 Fallback - Đã lấy được vị trí: $location');
+      } catch (e) {
+        debugPrint('⚠️ Fallback - Không thể lấy vị trí: $e');
       }
     }
   }
+
+  // ============ ETA CALCULATION ============
 
   void _updateETA() {
     if (_shipperLocation != null && _customerLocation != null) {
@@ -606,16 +999,22 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
         _customerLocation!.longitude,
       );
 
-      final remainingSeconds = distanceToCustomer / 5.5; // 5.5m/s ≈ 20km/h
+      // Giả sử tốc độ trung bình 20km/h ≈ 5.5m/s
+      final remainingSeconds = distanceToCustomer / 5.5;
       _estimatedArrivalMinutes = (remainingSeconds / 60).ceil();
       _estimatedArrivalTime = DateTime.now().add(
         Duration(minutes: _estimatedArrivalMinutes),
+      );
+
+      debugPrint(
+        '🕐 ETA: $_estimatedArrivalMinutes phút, Khoảng cách: ${distanceToCustomer.toStringAsFixed(0)}m',
       );
     } else {
       _estimatedArrivalMinutes = _estimatedMinutes;
       _estimatedArrivalTime = DateTime.now().add(
         Duration(minutes: _estimatedMinutes),
       );
+      debugPrint('🕐 ETA mặc định: $_estimatedArrivalMinutes phút');
     }
   }
 
@@ -625,7 +1024,7 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
     double lat2,
     double lon2,
   ) {
-    const R = 6371e3;
+    const R = 6371e3; // Bán kính Trái đất
     final phi1 = lat1 * pi / 180;
     final phi2 = lat2 * pi / 180;
     final deltaPhi = (lat2 - lat1) * pi / 180;
@@ -639,7 +1038,126 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
     return R * c;
   }
 
-  // ============ UI BUILD METHODS ============
+  // ============ SQLITE ============
+
+  Future<void> _saveLocationToSQLite(LatLng location) async {
+    try {
+      final shipperId = _assignedShipperId ?? widget.shipperId;
+
+      if (shipperId != null) {
+        await _dbHelper.addTrackingLocation(
+          orderId: widget.orderId,
+          shipperId: shipperId,
+          latitude: location.latitude,
+          longitude: location.longitude,
+        );
+        debugPrint('💾 Đã lưu vị trí vào SQLite: $location');
+      }
+    } catch (e) {
+      debugPrint('⚠️ Lỗi lưu SQLite: $e');
+    }
+  }
+
+  // ============ UI WIDGETS ============
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_isCustomer ? 'Theo dõi đơn hàng' : 'Giao hàng - Theo dõi'),
+        backgroundColor: _primaryColor,
+        actions: [
+          _buildConnectionStatus(),
+          const SizedBox(width: 8),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _isLoading ? null : _reinitializeTracking,
+            tooltip: 'Tải lại',
+          ),
+          if (_isShipperUser)
+            IconButton(
+              icon: const Icon(Icons.info_outline),
+              onPressed: _showDebugInfo,
+              tooltip: 'Thông tin',
+            ),
+        ],
+      ),
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    return Consumer<LocationProvider>(
+      builder: (context, locationProvider, child) {
+        // Debug: Kiểm tra location từ provider
+        if (_isShipperUser && locationProvider.currentLocation != null) {
+          final providerLocation = locationProvider.currentLocation!;
+
+          // So sánh với vị trí hiện tại
+          if (_shipperLocation == null ||
+              _shipperLocation!.latitude != providerLocation.latitude ||
+              _shipperLocation!.longitude != providerLocation.longitude) {
+            debugPrint('🔄 Provider có vị trí mới: $providerLocation');
+
+            // Cập nhật vị trí
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                setState(() {
+                  _shipperLocation = providerLocation;
+                  _shipperPath.add(providerLocation);
+                  _updateETA();
+                });
+
+                // Lưu vào SQLite
+                _saveLocationToSQLite(providerLocation);
+              }
+            });
+          }
+        }
+
+        return _isLoading
+            ? _buildLoadingScreen()
+            : Stack(
+                children: [
+                  // Bản đồ
+                  Positioned.fill(
+                    child: MapWidget(
+                      center: _getMapCenter(),
+                      zoom: _getMapZoom(),
+                      markers: _buildMarkers(),
+                      polylines: _buildPolylines(),
+                      interactive: true,
+                    ),
+                  ),
+
+                  // Thông tin ETA
+                  Positioned(
+                    top: MediaQuery.of(context).padding.top + 10,
+                    left: 16,
+                    right: 16,
+                    child: _buildETAInfoCard(),
+                  ),
+
+                  // Controls cho shipper
+                  if (_isShipperUser && widget.shipperId != null)
+                    _buildShipperControls(),
+
+                  // Nút kết nối lại Firebase
+                  if (!_isFirebaseConnected && !_usingFallbackData && mounted)
+                    Positioned(
+                      bottom: 20,
+                      left: 16,
+                      right: 16,
+                      child: _buildRetryButton(),
+                    ),
+
+                  // Debug overlay
+                  if (kDebugMode && _isShipperUser) _buildDebugOverlay(),
+                ],
+              );
+      },
+    );
+  }
 
   Widget _buildLoadingScreen() {
     return Center(
@@ -647,43 +1165,16 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           CircularProgressIndicator(color: _primaryColor),
-          SizedBox(height: 20),
+          const SizedBox(height: 20),
           Text(
-            'Đang tải thông tin tracking...',
-            style: TextStyle(
-              fontSize: 16,
-              color: Colors.grey[700],
-              fontWeight: FontWeight.w500,
-            ),
+            'Đang tải thông tin giao hàng...',
+            style: TextStyle(fontSize: 16, color: Colors.grey[700]),
           ),
-          SizedBox(height: 10),
-          if (!_isFirebaseConnected && !_usingFallbackData)
-            Column(
-              children: [
-                SizedBox(height: 10),
-                Text(
-                  'Đang kết nối Firebase...',
-                  style: TextStyle(fontSize: 14, color: Colors.orange[700]),
-                ),
-                SizedBox(height: 5),
-                Text(
-                  'Nếu không thể kết nối, sẽ sử dụng dữ liệu offline',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12, color: Colors.grey[500]),
-                ),
-              ],
-            ),
+          const SizedBox(height: 10),
           if (_usingFallbackData)
-            Column(
-              children: [
-                SizedBox(height: 10),
-                Icon(Icons.wifi_off, color: Colors.grey, size: 40),
-                SizedBox(height: 10),
-                Text(
-                  'Đang sử dụng chế độ offline',
-                  style: TextStyle(fontSize: 14, color: Colors.grey[600]),
-                ),
-              ],
+            Text(
+              'Đang sử dụng chế độ offline',
+              style: const TextStyle(fontSize: 14, color: Colors.orange),
             ),
         ],
       ),
@@ -693,127 +1184,96 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
   Widget _buildConnectionStatus() {
     if (_isFirebaseConnected) {
       return Container(
-        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
           color: Colors.green,
           borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black26,
-              blurRadius: 4,
-              offset: Offset(0, 2),
-            ),
-          ],
         ),
-        child: Row(
+        child: const Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(Icons.wifi, size: 14, color: Colors.white),
             SizedBox(width: 6),
             Text(
               'Realtime',
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
+              style: TextStyle(fontSize: 12, color: Colors.white),
             ),
           ],
         ),
       );
     } else if (_usingFallbackData) {
       return Container(
-        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
           color: Colors.orange,
           borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black26,
-              blurRadius: 4,
-              offset: Offset(0, 2),
-            ),
-          ],
         ),
-        child: Row(
+        child: const Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(Icons.wifi_off, size: 14, color: Colors.white),
             SizedBox(width: 6),
             Text(
               'Offline',
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
+              style: TextStyle(fontSize: 12, color: Colors.white),
             ),
           ],
         ),
       );
     }
-
-    return SizedBox();
+    return const SizedBox();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('Theo dõi giao hàng'),
-        backgroundColor: _primaryColor,
-        actions: [
-          _buildConnectionStatus(),
-          SizedBox(width: 8),
-          IconButton(
-            icon: Icon(Icons.refresh),
-            onPressed: _isLoading ? null : _reinitializeTracking,
-            tooltip: 'Tải lại tracking',
-          ),
-        ],
-      ),
-      body: _isLoading
-          ? _buildLoadingScreen()
-          : Stack(
-              children: [
-                // Map
-                Positioned.fill(
-                  child: MapWidget(
-                    center:
-                        _customerLocation ??
-                        _shipperLocation ??
-                        LatLng(21.0285, 105.8542),
-                    zoom: _shipperLocation != null ? 15.0 : 13.0,
-                    markers: _buildMarkers(),
-                    polylines: _buildPolylines(),
-                    interactive: true,
-                  ),
-                ),
-
-                // ETA Info Card
-                Positioned(
-                  top: MediaQuery.of(context).padding.top + 10,
-                  left: 16,
-                  right: 16,
-                  child: _buildETAInfoCard(),
-                ),
-
-                // Shipper Controls (if shipper view)
-                if (_isShipperView && widget.shipperId != null)
-                  _buildShipperControls(),
-
-                // Retry Firebase button (if not connected)
-                if (!_isFirebaseConnected && !_usingFallbackData)
-                  Positioned(
-                    bottom: 20,
-                    left: 0,
-                    right: 0,
-                    child: _buildRetryButton(),
-                  ),
-              ],
+  Widget _buildDebugOverlay() {
+    return Positioned(
+      bottom: 20,
+      left: 20,
+      child: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: Colors.black54,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Trạng thái: $_orderStatus',
+              style: const TextStyle(color: Colors.white, fontSize: 10),
             ),
+            Text(
+              'Tracking: $_isTracking',
+              style: TextStyle(
+                color: _isTracking ? Colors.green : Colors.red,
+                fontSize: 10,
+              ),
+            ),
+            Text(
+              'Vị trí: ${_shipperLocation?.toString() ?? "null"}',
+              style: const TextStyle(color: Colors.white, fontSize: 10),
+            ),
+            Text(
+              'Số điểm: ${_shipperPath.length}',
+              style: const TextStyle(color: Colors.white, fontSize: 10),
+            ),
+            Text(
+              'Firebase: $_isFirebaseConnected',
+              style: TextStyle(
+                color: _isFirebaseConnected ? Colors.green : Colors.red,
+                fontSize: 10,
+              ),
+            ),
+            Text(
+              'Loại user: ${widget.userType}',
+              style: const TextStyle(color: Colors.white, fontSize: 10),
+            ),
+          ],
+        ),
+      ),
     );
   }
+
+  // ============ ETA INFO CARD ============
 
   Widget _buildETAInfoCard() {
     final isDelivering = _orderStatus == 'dang_giao';
@@ -822,93 +1282,108 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
       margin: EdgeInsets.zero,
       elevation: 8,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Header with status
-            Row(
-              children: [
-                Container(
-                  padding: EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: isDelivering
-                        ? _secondaryColor.withOpacity(0.1)
-                        : _accentColor.withOpacity(0.1),
-                    borderRadius: BorderRadius.circular(12),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          minWidth: MediaQuery.of(context).size.width * 0.9,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: isDelivering
+                          ? _secondaryColor.withOpacity(0.1)
+                          : _accentColor.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      isDelivering ? Icons.directions_bike : Icons.access_time,
+                      color: isDelivering ? _secondaryColor : _accentColor,
+                      size: 20,
+                    ),
                   ),
-                  child: Icon(
-                    isDelivering ? Icons.directions_bike : Icons.timer,
-                    color: isDelivering ? _secondaryColor : _accentColor,
-                    size: 20,
-                  ),
-                ),
-                SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _getStatusText(_orderStatus),
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          color: _getStatusColor(_orderStatus),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _getStatusText(_orderStatus),
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: _getStatusColor(_orderStatus),
+                          ),
                         ),
-                      ),
-                      SizedBox(height: 2),
-                      Text(
-                        'Mã đơn: #${widget.orderId}',
-                        style: TextStyle(fontSize: 12, color: Colors.grey[600]),
-                      ),
-                    ],
+                        const SizedBox(height: 2),
+                        Text(
+                          'Đơn hàng #${widget.orderId}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey[600],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                if (_usingFallbackData)
-                  Tooltip(
-                    message: 'Đang sử dụng dữ liệu offline',
-                    child: Icon(Icons.wifi_off, color: Colors.orange, size: 20),
+                  if (_usingFallbackData)
+                    const Icon(Icons.wifi_off, color: Colors.orange, size: 20),
+                ],
+              ),
+
+              const SizedBox(height: 16),
+
+              // Thông tin thời gian và khoảng cách
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildInfoItem(
+                      icon: Icons.access_time,
+                      iconColor: _accentColor,
+                      title: isDelivering ? 'Đến trong' : 'Ước tính',
+                      value: '${_estimatedArrivalMinutes} phút',
+                      subtitle: _estimatedArrivalTime != null
+                          ? '~ ${_formatTime(_estimatedArrivalTime!)}'
+                          : 'Đang tính...',
+                    ),
                   ),
-              ],
-            ),
 
-            SizedBox(height: 16),
+                  Container(
+                    width: 1,
+                    height: 40,
+                    color: Colors.grey[300],
+                    margin: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
 
-            // ETA and Distance
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                _buildInfoItem(
-                  icon: Icons.access_time,
-                  iconColor: _accentColor,
-                  title: isDelivering ? 'Đến trong' : 'Ước tính',
-                  value: '${_estimatedArrivalMinutes} phút',
-                  subtitle: _estimatedArrivalTime != null
-                      ? '~ ${_formatTime(_estimatedArrivalTime!)}'
-                      : 'Đang tính...',
-                ),
-                Container(width: 1, height: 40, color: Colors.grey[300]),
-                _buildInfoItem(
-                  icon: Icons.directions,
-                  iconColor: _primaryColor,
-                  title: 'Khoảng cách',
-                  value: _estimatedDistance >= 1000
-                      ? '${(_estimatedDistance / 1000).toStringAsFixed(1)} km'
-                      : '${_estimatedDistance.round()} m',
-                  subtitle:
-                      _shipperLocation != null && _customerLocation != null
-                      ? 'Còn ${(_calculateHaversineDistance(_shipperLocation!.latitude, _shipperLocation!.longitude, _customerLocation!.latitude, _customerLocation!.longitude) / 1000).toStringAsFixed(1)} km'
-                      : 'Từ cửa hàng',
-                ),
-              ],
-            ),
+                  Expanded(
+                    child: _buildInfoItem(
+                      icon: Icons.directions,
+                      iconColor: _primaryColor,
+                      title: 'Khoảng cách',
+                      value: _estimatedDistance >= 1000
+                          ? '${(_estimatedDistance / 1000).toStringAsFixed(1)} km'
+                          : '${_estimatedDistance.round()} m',
+                      subtitle:
+                          _shipperLocation != null && _customerLocation != null
+                          ? '${(_calculateHaversineDistance(_shipperLocation!.latitude, _shipperLocation!.longitude, _customerLocation!.latitude, _customerLocation!.longitude) / 1000).toStringAsFixed(1)} km còn lại'
+                          : 'Đang tính...',
+                    ),
+                  ),
+                ],
+              ),
 
-            SizedBox(height: 12),
+              const SizedBox(height: 12),
 
-            // Person info (Customer or Shipper)
-            _buildPersonInfo(),
-          ],
+              // Thông tin người nhận/shipper
+              _buildPersonInfo(),
+            ],
+          ),
         ),
       ),
     );
@@ -927,21 +1402,24 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
         Row(
           children: [
             Container(
-              padding: EdgeInsets.all(4),
+              padding: const EdgeInsets.all(4),
               decoration: BoxDecoration(
                 color: iconColor.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Icon(icon, size: 16, color: iconColor),
             ),
-            SizedBox(width: 6),
-            Text(
-              title,
-              style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ],
         ),
-        SizedBox(height: 4),
+        const SizedBox(height: 4),
         Text(
           value,
           style: TextStyle(
@@ -949,8 +1427,13 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
             fontWeight: FontWeight.bold,
             color: Colors.grey[800],
           ),
+          overflow: TextOverflow.ellipsis,
         ),
-        Text(subtitle, style: TextStyle(fontSize: 11, color: Colors.grey[500])),
+        Text(
+          subtitle,
+          style: const TextStyle(fontSize: 11, color: Colors.grey),
+          overflow: TextOverflow.ellipsis,
+        ),
       ],
     );
   }
@@ -967,7 +1450,7 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
 
   Widget _buildShipperInfoCard() {
     return Container(
-      padding: EdgeInsets.all(12),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: _secondaryColor.withOpacity(0.05),
         borderRadius: BorderRadius.circular(12),
@@ -984,31 +1467,50 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
               color: _secondaryColor,
             ),
           ),
-          SizedBox(width: 12),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   _shipperName!,
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                SizedBox(height: 2),
+                const SizedBox(height: 2),
                 Text(
                   'Đang trên đường giao hàng',
                   style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
           ),
-          if (_isShipperView && _isTracking)
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                color: Colors.red,
-                shape: BoxShape.circle,
-              ),
+          if (_isTracking)
+            AnimatedBuilder(
+              animation: _pulseAnimation,
+              builder: (context, child) {
+                return Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: Colors.green.withOpacity(_pulseAnimation.value),
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.green.withOpacity(
+                          0.5 * _pulseAnimation.value,
+                        ),
+                        blurRadius: 4,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
         ],
       ),
@@ -1017,7 +1519,7 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
 
   Widget _buildCustomerInfoCard() {
     return Container(
-      padding: EdgeInsets.all(12),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.grey[50],
         borderRadius: BorderRadius.circular(12),
@@ -1029,19 +1531,24 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
             backgroundColor: _primaryColor.withOpacity(0.1),
             child: Icon(Icons.person, size: 16, color: _primaryColor),
           ),
-          SizedBox(width: 12),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   _customerName,
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                SizedBox(height: 2),
+                const SizedBox(height: 2),
                 Text(
                   _customerPhone,
                   style: TextStyle(fontSize: 13, color: Colors.grey[600]),
+                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
@@ -1051,26 +1558,28 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
     );
   }
 
+  // ============ SHIPPER CONTROLS ============
+
   Widget _buildShipperControls() {
     return Positioned(
-      bottom: 100,
+      bottom: 120,
       right: 16,
       child: Column(
         children: [
-          // Center to shipper button
+          // Nút định vị
           FloatingActionButton.small(
-            heroTag: 'location_btn',
-            onPressed: () => _centerToShipper(),
+            heroTag: 'location_${widget.orderId}',
+            onPressed: _centerToShipper,
             backgroundColor: Colors.white,
             child: Icon(Icons.my_location, color: _secondaryColor),
             elevation: 4,
           ),
-          SizedBox(height: 12),
+          const SizedBox(height: 12),
 
-          // Start/Stop tracking button
+          // Nút bắt đầu/dừng tracking
           FloatingActionButton(
-            heroTag: 'tracking_btn',
-            onPressed: () => _toggleTracking(),
+            heroTag: 'tracking_${widget.orderId}',
+            onPressed: _toggleTracking,
             backgroundColor: _isTracking ? Colors.red : _secondaryColor,
             child: Icon(
               _isTracking ? Icons.stop : Icons.play_arrow,
@@ -1078,14 +1587,24 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
             ),
             elevation: 4,
           ),
-          SizedBox(height: 12),
+          const SizedBox(height: 12),
 
-          // Update status button
+          // Nút cập nhật trạng thái
           FloatingActionButton.small(
-            heroTag: 'status_btn',
-            onPressed: () => _updateOrderStatus(),
+            heroTag: 'status_${widget.orderId}',
+            onPressed: _updateOrderStatus,
             backgroundColor: Colors.white,
-            child: Icon(Icons.check, color: Colors.green),
+            child: const Icon(Icons.check, color: Colors.green),
+            elevation: 4,
+          ),
+          const SizedBox(height: 12),
+
+          // Nút test Firebase
+          FloatingActionButton.small(
+            heroTag: 'test_firebase_${widget.orderId}',
+            onPressed: _testFirebaseConnection,
+            backgroundColor: Colors.purple,
+            child: const Icon(Icons.cloud_upload, color: Colors.white),
             elevation: 4,
           ),
         ],
@@ -1094,69 +1613,77 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
   }
 
   Widget _buildRetryButton() {
-    return Center(
-      child: ElevatedButton.icon(
-        onPressed: _reconnectToFirebase,
-        icon: Icon(Icons.wifi, size: 20),
-        label: Text('Thử kết nối lại Firebase'),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.orange,
-          foregroundColor: Colors.white,
-          padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(30),
-          ),
-          elevation: 4,
-        ),
+    return ElevatedButton.icon(
+      onPressed: _reconnectToFirebase,
+      icon: const Icon(Icons.wifi, size: 20),
+      label: const Text('Kết nối lại Firebase'),
+      style: ElevatedButton.styleFrom(
+        backgroundColor: Colors.orange,
+        foregroundColor: Colors.white,
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
       ),
     );
   }
 
-  // ============ MAP MARKERS ============
+  // ============ MAP MARKERS & POLYLINES ============
 
   List<Marker> _buildMarkers() {
     final markers = <Marker>[];
-    final iconSize = 45.0;
+    const markerSize = 40.0;
 
-    // Restaurant marker
+    // Marker cửa hàng
     if (_restaurantLocation != null) {
       markers.add(
         Marker(
           point: _restaurantLocation!,
-          width: iconSize,
-          height: iconSize,
+          width: markerSize,
+          height: markerSize,
           builder: (ctx) => Container(
-            child: Column(
+            child: Stack(
               children: [
-                Container(
-                  padding: EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(25),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black26,
-                        blurRadius: 8,
-                        offset: Offset(0, 4),
-                      ),
-                    ],
-                    border: Border.all(color: _primaryColor, width: 2),
-                  ),
-                  child: Icon(Icons.store, color: _primaryColor, size: 24),
-                ),
-                SizedBox(height: 4),
-                Container(
-                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: _primaryColor,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    'Cửa hàng',
-                    style: TextStyle(
-                      fontSize: 11,
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  child: Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
                       color: Colors.white,
-                      fontWeight: FontWeight.bold,
+                      borderRadius: BorderRadius.circular(15),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black26,
+                          blurRadius: 4,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                      border: Border.all(color: _primaryColor, width: 2),
+                    ),
+                    child: Icon(Icons.store, color: _primaryColor, size: 16),
+                  ),
+                ),
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _primaryColor,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'CH',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 8,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ),
@@ -1167,45 +1694,62 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
       );
     }
 
-    // Customer marker
+    // Marker khách hàng
     if (_customerLocation != null) {
       markers.add(
         Marker(
           point: _customerLocation!,
-          width: iconSize,
-          height: iconSize,
+          width: markerSize,
+          height: markerSize,
           builder: (ctx) => Container(
-            child: Column(
+            child: Stack(
               children: [
-                Container(
-                  padding: EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(25),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black26,
-                        blurRadius: 8,
-                        offset: Offset(0, 4),
-                      ),
-                    ],
-                    border: Border.all(color: Colors.red, width: 2),
-                  ),
-                  child: Icon(Icons.location_on, color: Colors.red, size: 24),
-                ),
-                SizedBox(height: 4),
-                Container(
-                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.red,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    'Điểm đến',
-                    style: TextStyle(
-                      fontSize: 11,
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  child: Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
                       color: Colors.white,
-                      fontWeight: FontWeight.bold,
+                      borderRadius: BorderRadius.circular(15),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black26,
+                          blurRadius: 4,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                      border: Border.all(color: Colors.red, width: 2),
+                    ),
+                    child: const Icon(
+                      Icons.location_on,
+                      color: Colors.red,
+                      size: 16,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.red,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'KH',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 8,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ),
@@ -1216,68 +1760,85 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
       );
     }
 
-    // Shipper marker
+    // Marker shipper
     if (_shipperLocation != null) {
       markers.add(
         Marker(
           point: _shipperLocation!,
-          width: iconSize,
-          height: iconSize,
+          width: markerSize,
+          height: markerSize,
           builder: (ctx) => Container(
-            child: Column(
+            child: Stack(
               children: [
-                Container(
-                  padding: EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(25),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black26,
-                        blurRadius: 8,
-                        spreadRadius: 1,
-                        offset: Offset(0, 4),
-                      ),
-                    ],
-                    border: Border.all(color: _secondaryColor, width: 3),
-                  ),
-                  child: Stack(
-                    children: [
-                      Icon(
-                        Icons.directions_bike,
-                        color: _secondaryColor,
-                        size: 24,
-                      ),
-                      if (_isTracking && _isShipperView)
-                        Positioned(
-                          right: 0,
-                          top: 0,
-                          child: Container(
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              color: Colors.red,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white, width: 2),
-                            ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  child: Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(15),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black26,
+                          blurRadius: 4,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                      border: Border.all(color: _secondaryColor, width: 2),
+                    ),
+                    child: Stack(
+                      children: [
+                        Center(
+                          child: Icon(
+                            Icons.directions_bike,
+                            color: _secondaryColor,
+                            size: 16,
                           ),
                         ),
-                    ],
+                        if (_isTracking)
+                          Positioned(
+                            right: 0,
+                            top: 0,
+                            child: Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: Colors.green,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
-                SizedBox(height: 4),
-                Container(
-                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: _secondaryColor,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    'Shipper',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _secondaryColor,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'SP',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 8,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ),
@@ -1294,7 +1855,7 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
   List<Polyline> _buildPolylines() {
     final polylines = <Polyline>[];
 
-    // Main route
+    // Đường đi từ cửa hàng đến khách hàng
     if (_routePoints.isNotEmpty) {
       polylines.add(
         Polyline(
@@ -1307,7 +1868,7 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
       );
     }
 
-    // Shipper path
+    // Đường đi của shipper
     if (_shipperPath.length > 1) {
       polylines.add(
         Polyline(
@@ -1334,6 +1895,235 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
     setState(() => _isLoading = true);
     await _tryConnectToFirebase();
     setState(() => _isLoading = false);
+  }
+
+  void _centerToShipper() {
+    if (_shipperLocation != null) {
+      _showSnackBar('Đã định vị đến shipper', _secondaryColor);
+    } else {
+      _showSnackBar('Chưa có vị trí shipper', Colors.orange);
+    }
+  }
+
+  Future<void> _updateOrderStatus() async {
+    final newStatus = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Cập nhật trạng thái'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.directions_bike, color: Colors.blue),
+              title: const Text('Đang giao hàng'),
+              onTap: () => Navigator.pop(context, 'dang_giao'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.check_circle, color: Colors.green),
+              title: const Text('Đã giao thành công'),
+              onTap: () => Navigator.pop(context, 'da_giao'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.cancel, color: Colors.red),
+              title: const Text('Đã hủy đơn hàng'),
+              onTap: () => Navigator.pop(context, 'da_huy'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('HỦY'),
+          ),
+        ],
+      ),
+    );
+
+    if (newStatus != null) {
+      try {
+        await _dbHelper.updateOrderStatus(widget.orderId, newStatus);
+
+        if (_isFirebaseConnected && _orderKey.isNotEmpty) {
+          await _firebaseRef.child('orders').child(_orderKey).update({
+            'status': newStatus,
+            'lastUpdate': ServerValue.timestamp,
+          });
+        }
+
+        setState(() => _orderStatus = newStatus);
+        _showSnackBar('Đã cập nhật trạng thái', Colors.green);
+
+        // Nếu chuyển sang trạng thái khác "dang_giao", dừng tracking
+        if (newStatus != 'dang_giao' && _isTracking) {
+          _stopRealtimeTracking();
+        }
+
+        // Nếu chuyển sang "dang_giao", tự động start tracking nếu là shipper
+        if (newStatus == 'dang_giao' && _isShipperUser && !_isTracking) {
+          _checkAndAutoStartTracking();
+        }
+      } catch (e) {
+        _showError('Lỗi cập nhật: $e');
+      }
+    }
+  }
+
+  Future<void> _testFirebaseConnection() async {
+    debugPrint('\n🔥=== TEST FIREBASE CONNECTION ===');
+
+    // 1. Test kết nối
+    debugPrint('1. Testing Firebase connection...');
+    try {
+      await _firebaseRef
+          .child('test')
+          .set({
+            'test': DateTime.now().millisecondsSinceEpoch,
+            'shipperId': _shipperKey,
+          })
+          .timeout(const Duration(seconds: 5));
+      debugPrint('✅ Firebase connection: OK');
+    } catch (e) {
+      debugPrint('❌ Firebase connection: FAILED - $e');
+    }
+
+    // 2. Test ghi dữ liệu
+    debugPrint('2. Testing write to shippers node...');
+    try {
+      if (_shipperKey.isNotEmpty) {
+        await _firebaseRef.child('shippers').child(_shipperKey).update({
+          'testTime': DateTime.now().toString(),
+          'status': 'testing',
+        });
+        debugPrint('✅ Write to shippers: OK');
+      } else {
+        debugPrint('⚠️ Shipper key is empty');
+      }
+    } catch (e) {
+      debugPrint('❌ Write to shippers: FAILED - $e');
+    }
+
+    // 3. Test gửi vị trí
+    debugPrint('3. Testing location update...');
+    if (_shipperLocation != null) {
+      await _sendLocationToFirebase(_shipperLocation!);
+    } else {
+      debugPrint('⚠️ No shipper location available');
+    }
+
+    // 4. Hiển thị kết quả
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Kết quả Test Firebase'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Shipper Key: $_shipperKey'),
+            Text('Is Connected: $_isFirebaseConnected'),
+            Text('Order Status: $_orderStatus'),
+            Text('Is Tracking: $_isTracking'),
+            const SizedBox(height: 10),
+            Text('Vị trí hiện tại: ${_shipperLocation?.toString() ?? "null"}'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Đóng'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(context);
+              _reconnectToFirebase();
+            },
+            child: const Text('Kết nối lại'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showDebugInfo() {
+    final locationProvider = Provider.of<LocationProvider>(
+      context,
+      listen: false,
+    );
+
+    debugPrint('\n🔍=== DEBUG INFO ===');
+    debugPrint('📍 Cửa hàng: $_restaurantLocation');
+    debugPrint('👤 Khách hàng: $_customerLocation');
+    debugPrint('🚴 Shipper: $_shipperLocation');
+    debugPrint('🚴 Provider Location: ${locationProvider.currentLocation}');
+    debugPrint('🛣️ Route points: ${_routePoints.length}');
+    debugPrint('📏 Shipper path: ${_shipperPath.length}');
+    debugPrint('📊 Status: $_orderStatus');
+    debugPrint('📡 Firebase: $_isFirebaseConnected');
+    debugPrint('📱 Tracking: $_isTracking');
+    debugPrint('👤 Shipper View: $_isShipperView');
+    debugPrint('👤 User Type: ${widget.userType}');
+    debugPrint('🔑 Shipper Key: $_shipperKey');
+    debugPrint('🔑 Order Key: $_orderKey');
+    debugPrint('⏰ Timer active: ${_locationUpdateTimer?.isActive ?? false}');
+
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Thông tin Debug'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Firebase Connected: $_isFirebaseConnected'),
+              Text('Shipper Key: $_shipperKey'),
+              Text('Order Key: $_orderKey'),
+              Text('Tracking Active: $_isTracking'),
+              Text('Timer Active: ${_locationUpdateTimer?.isActive ?? false}'),
+              const Divider(),
+              Text(
+                'Shipper Location: ${_shipperLocation?.toString() ?? "null"}',
+              ),
+              Text('Path Points: ${_shipperPath.length}'),
+              Text('Last Update: ${DateTime.now().toString()}'),
+              Text('Logic: Update Firebase mỗi 1 phút, nếu di chuyển > 5m'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Đóng'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(context);
+              _reinitializeTracking();
+            },
+            child: const Text('Reload'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(context);
+              _testFirebaseConnection();
+            },
+            child: const Text('Test Firebase'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  LatLng _getMapCenter() {
+    if (_shipperLocation != null) return _shipperLocation!;
+    if (_customerLocation != null) return _customerLocation!;
+    if (_restaurantLocation != null) return _restaurantLocation!;
+    return const LatLng(21.0285, 105.8542);
+  }
+
+  double _getMapZoom() {
+    if (_shipperLocation != null) return 15.0;
+    if (_customerLocation != null || _restaurantLocation != null) return 13.0;
+    return 12.0;
   }
 
   String _getStatusText(String status) {
@@ -1370,85 +2160,12 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
     }
   }
 
-  void _centerToShipper() {
-    if (_shipperLocation != null) {
-      // TODO: Implement map centering
-      print('📍 Centering to shipper location');
-      _showSnackBar('Đã định vị đến shipper', _secondaryColor);
-    }
-  }
-
-  void _toggleTracking() {
-    if (_isTracking) {
-      _stopTracking();
-      _showSnackBar('Đã dừng tracking', Colors.grey);
-    } else {
-      _startTracking();
-      _showSnackBar('Đã bắt đầu tracking', _secondaryColor);
-    }
-  }
-
-  Future<void> _updateOrderStatus() async {
-    final newStatus = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Cập nhật trạng thái'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(Icons.directions_bike, color: Colors.blue),
-              title: Text('Đang giao hàng'),
-              onTap: () => Navigator.pop(context, 'dang_giao'),
-            ),
-            ListTile(
-              leading: Icon(Icons.check_circle, color: Colors.green),
-              title: Text('Đã giao thành công'),
-              onTap: () => Navigator.pop(context, 'da_giao'),
-            ),
-            ListTile(
-              leading: Icon(Icons.cancel, color: Colors.red),
-              title: Text('Đã hủy đơn hàng'),
-              onTap: () => Navigator.pop(context, 'da_huy'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text('HỦY'),
-          ),
-        ],
-      ),
-    );
-
-    if (newStatus != null) {
-      try {
-        // Update SQLite
-        await _dbHelper.updateOrderStatus(widget.orderId, newStatus);
-
-        // Update Firebase if connected
-        if (_isFirebaseConnected) {
-          await _firebaseRef.child('orders/${widget.orderId}').update({
-            'status': newStatus,
-            'lastUpdate': ServerValue.timestamp,
-          });
-        }
-
-        setState(() => _orderStatus = newStatus);
-        _showSnackBar('Đã cập nhật trạng thái', Colors.green);
-      } catch (e) {
-        _showError('Lỗi cập nhật: $e');
-      }
-    }
-  }
-
   void _showError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: Colors.red,
-        duration: Duration(seconds: 3),
+        duration: const Duration(seconds: 3),
       ),
     );
   }
@@ -1458,27 +2175,21 @@ class _DeliveryTrackingScreenState extends State<DeliveryTrackingScreen> {
       SnackBar(
         content: Text(message),
         backgroundColor: color,
-        duration: Duration(seconds: 2),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
 
   void _showStatusNotification(String status) {
-    String message;
-    Color color;
+    String message = 'Trạng thái đơn hàng đã được cập nhật';
+    Color color = Colors.grey;
 
-    switch (status) {
-      case 'dang_giao':
-        message = 'Shipper đã bắt đầu giao hàng!';
-        color = Colors.blue;
-        break;
-      case 'da_giao':
-        message = 'Đơn hàng đã được giao!';
-        color = Colors.green;
-        break;
-      default:
-        message = 'Trạng thái đơn hàng đã được cập nhật';
-        color = Colors.grey;
+    if (status == 'dang_giao') {
+      message = 'Shipper đã bắt đầu giao hàng!';
+      color = Colors.blue;
+    } else if (status == 'da_giao') {
+      message = 'Đơn hàng đã được giao thành công!';
+      color = Colors.green;
     }
 
     _showSnackBar(message, color);

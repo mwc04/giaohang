@@ -898,6 +898,7 @@ import '../../providers/auth_provider.dart';
 import '../../database/database_helper.dart';
 import '../../widgets/address_search_field.dart';
 import '../../services/nominatim_service.dart';
+import '../../database/database_firebase.dart';
 import '../app_main_screen.dart';
 
 class CartScreen extends StatefulWidget {
@@ -909,6 +910,7 @@ class CartScreen extends StatefulWidget {
 
 class _CartScreenState extends State<CartScreen> {
   final DatabaseHelper _dbHelper = DatabaseHelper();
+  final DatabaseFirebase _dbFirebase = DatabaseFirebase();
   bool _isProcessingOrder = false;
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
@@ -2015,7 +2017,7 @@ class _CartScreenState extends State<CartScreen> {
 
       final finalAmount = totalAmount + shippingFee;
 
-      // Lưu vào database
+      // Lưu vào SQLite trước
       final db = await _dbHelper.database;
       final orderId = await db.insert('DonHang', {
         'maDon': orderCode,
@@ -2034,7 +2036,7 @@ class _CartScreenState extends State<CartScreen> {
         'ngayDat': DateTime.now().toIso8601String(),
       });
 
-      // Lưu chi tiết đơn hàng
+      // Lưu chi tiết đơn hàng vào SQLite
       for (var item in cartProvider.cartItems) {
         await db.insert('ChiTietDonHang', {
           'donHangId': orderId,
@@ -2043,6 +2045,20 @@ class _CartScreenState extends State<CartScreen> {
           'donGia': item.product.gia,
           'thanhTien': item.subtotal,
         });
+      }
+
+      // THÊM PHẦN NÀY: Đồng bộ lên Firebase
+      // Phần đồng bộ Firebase trong hàm _placeOrder
+      try {
+        final firebaseOrderId = await _dbFirebase.createOrder(orderId);
+        print('✅ Đã đồng bộ đơn hàng lên Firebase với ID: $firebaseOrderId');
+        _showSnackBar('Đã đồng bộ lên Firebase thành công', Colors.green);
+      } catch (firebaseError) {
+        print('⚠️ Lưu Firebase thất bại: $firebaseError');
+        _showSnackBar(
+          'Đã lưu đơn hàng cục bộ, sẽ đồng bộ khi có mạng',
+          Colors.orange,
+        );
       }
 
       // Xóa giỏ hàng

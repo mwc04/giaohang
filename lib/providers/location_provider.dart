@@ -16,6 +16,9 @@ class LocationProvider extends ChangeNotifier {
   LatLng? _selectedLocation;
   List<LatLng> _routePoints = [];
   bool _isTracking = false;
+  Timer? _trackingTimer;
+  int? _currentOrderId;
+  int? _currentShipperId;
 
   // Services
   final NominatimService _nominatimService = NominatimService();
@@ -34,13 +37,13 @@ class LocationProvider extends ChangeNotifier {
   /// Lấy vị trí hiện tại của thiết bị
   Future<LatLng> getCurrentLocation() async {
     try {
-      // Kiểm tra dịch vụ vị trí
+      print('📍 LocationProvider: Đang lấy vị trí hiện tại...');
+
       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
         throw Exception('Vui lòng bật dịch vụ vị trí');
       }
 
-      // Kiểm tra quyền
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -53,18 +56,40 @@ class LocationProvider extends ChangeNotifier {
         throw Exception('Quyền truy cập vị trí bị từ chối vĩnh viễn');
       }
 
-      // Lấy vị trí
       Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.best,
+        desiredAccuracy: LocationAccuracy.bestForNavigation,
+        timeLimit: Duration(seconds: 10),
       );
 
       _currentLocation = LatLng(position.latitude, position.longitude);
-      notifyListeners();
 
+      print('📍 LocationProvider: Đã lấy vị trí: $_currentLocation');
+
+      notifyListeners();
       return _currentLocation!;
     } catch (e) {
-      print('❌ Lỗi lấy vị trí: $e');
+      print('❌ LocationProvider: Lỗi lấy vị trí: $e');
       throw Exception('Không thể lấy vị trí: $e');
+    }
+  }
+
+  /// Cập nhật vị trí hiện tại
+  Future<void> updateCurrentLocation() async {
+    try {
+      Position position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.bestForNavigation,
+        timeLimit: Duration(seconds: 5),
+      );
+
+      _currentLocation = LatLng(position.latitude, position.longitude);
+
+      print('📍 LocationProvider: Cập nhật vị trí: $_currentLocation');
+
+      notifyListeners();
+    } catch (e) {
+      print('⚠️ LocationProvider: Lỗi cập nhật vị trí: $e');
+      // Vẫn thông báo cho listener biết có lỗi
+      notifyListeners();
     }
   }
 
@@ -76,19 +101,17 @@ class LocationProvider extends ChangeNotifier {
 
   // ============ ROUTE METHODS ============
 
-  /// Tính toán đường đi giữa 2 điểm
   Future<void> calculateRoute(LatLng start, LatLng end) async {
     try {
       _routePoints = await _osrmService.getRoute(start, end);
       notifyListeners();
     } catch (e) {
       print('❌ Lỗi tính đường đi: $e');
-      _routePoints = [start, end]; // Fallback: đường thẳng
+      _routePoints = [start, end];
       notifyListeners();
     }
   }
 
-  /// Tính đường đi từ cửa hàng đến địa chỉ đơn hàng
   Future<List<LatLng>> calculateOrderRoute(int orderId) async {
     try {
       final address = await _nominatimService.getOrderAddress(orderId);
@@ -105,7 +128,6 @@ class LocationProvider extends ChangeNotifier {
     }
   }
 
-  /// Xóa đường đi
   void clearRoute() {
     _routePoints.clear();
     notifyListeners();
@@ -113,12 +135,10 @@ class LocationProvider extends ChangeNotifier {
 
   // ============ ADDRESS METHODS ============
 
-  /// Tìm kiếm địa chỉ
   Future<List<Address>> searchAddress(String query) async {
     return await _nominatimService.searchAddress(query);
   }
 
-  /// Lấy địa chỉ từ tọa độ
   Future<Address> getAddressFromCoordinates(LatLng location) async {
     return await _nominatimService.getAddressFromCoordinates(
       location.latitude,
@@ -126,12 +146,10 @@ class LocationProvider extends ChangeNotifier {
     );
   }
 
-  /// Lấy địa chỉ đơn hàng
   Future<Address?> getOrderAddress(int orderId) async {
     return await _nominatimService.getOrderAddress(orderId);
   }
 
-  /// Cập nhật địa chỉ cho đơn hàng
   Future<Map<String, dynamic>> updateOrderAddress(
     int orderId,
     Address address,
@@ -141,31 +159,24 @@ class LocationProvider extends ChangeNotifier {
 
   // ============ SHIPPING METHODS ============
 
-  /// Tính khoảng cách từ cửa hàng
   Future<double> calculateOrderDistance(int orderId) async {
     return await _nominatimService.calculateDistanceFromRestaurant(orderId);
   }
 
-  /// Tính tiền ship cho đơn hàng
   Future<double> calculateShippingFee(int orderId) async {
     return await _nominatimService.calculateShippingFeeForOrder(orderId);
   }
 
-  /// Tính tiền ship theo địa chỉ (SỬA LẠI Ở ĐÂY)
   double calculateShippingFeeForAddress(Address address) {
-    // Tính khoảng cách
     final distance = _calculateDistance(
       NominatimService.restaurantLat,
       NominatimService.restaurantLng,
       address.latitude,
       address.longitude,
     );
-
-    // Tính phí ship
     return _calculateShippingFee(distance);
   }
 
-  /// Kiểm tra có giao được đến địa chỉ không
   bool canDeliverToAddress(Address address) {
     return _nominatimService.isInDeliveryArea(
       address.latitude,
@@ -173,12 +184,10 @@ class LocationProvider extends ChangeNotifier {
     );
   }
 
-  /// Kiểm tra đơn hàng có giao được không
   Future<bool> canDeliverOrder(int orderId) async {
     return await _nominatimService.canDeliverOrder(orderId);
   }
 
-  /// Lấy tọa độ cửa hàng
   LatLng getRestaurantLocation() {
     return _nominatimService.getRestaurantLocation();
   }
@@ -190,59 +199,100 @@ class LocationProvider extends ChangeNotifier {
     required int orderId,
     required int shipperId,
   }) async {
+    if (_isTracking) {
+      print('⚠️ Đã tracking rồi, không làm gì');
+      return;
+    }
+
+    print(
+      '🚀 LocationProvider: Bắt đầu tracking đơn hàng $orderId cho shipper $shipperId',
+    );
+
     _isTracking = true;
+    _currentOrderId = orderId;
+    _currentShipperId = shipperId;
 
-    // Lấy vị trí hiện tại
-    final location = await getCurrentLocation();
+    try {
+      // Lấy vị trí hiện tại lần đầu
+      await getCurrentLocation();
 
-    // Lưu vào local database
-    await _dbHelper.addTrackingLocation(
-      orderId: orderId,
-      shipperId: shipperId,
-      latitude: location.latitude,
-      longitude: location.longitude,
-    );
+      if (_currentLocation != null) {
+        // Lưu vào local database
+        await _dbHelper.addTrackingLocation(
+          orderId: orderId,
+          shipperId: shipperId,
+          latitude: _currentLocation!.latitude,
+          longitude: _currentLocation!.longitude,
+        );
 
-    // Gửi lên Firebase cho realtime
-    await _firebaseTracker.updateShipperLocation(
-      shipperId: shipperId.toString(),
-      location: location,
-      orderId: orderId.toString(),
-    );
+        // Gửi lên Firebase cho realtime
+        await _firebaseTracker.updateShipperLocation(
+          shipperId: shipperId.toString(),
+          location: _currentLocation!,
+          orderId: orderId.toString(),
+        );
 
-    // Bắt đầu cập nhật vị trí định kỳ
-    _startPeriodicTracking(orderId, shipperId);
+        print('📍 LocationProvider: Đã lưu vị trí đầu tiên');
+      }
 
-    notifyListeners();
+      // Bắt đầu cập nhật vị trí định kỳ
+      _startPeriodicTracking();
+
+      notifyListeners();
+      print('✅ LocationProvider: Tracking đã bắt đầu');
+    } catch (e) {
+      print('❌ LocationProvider: Lỗi bắt đầu tracking: $e');
+      _isTracking = false;
+      _currentOrderId = null;
+      _currentShipperId = null;
+    }
   }
 
   /// Shipper: Cập nhật vị trí định kỳ
-  void _startPeriodicTracking(int orderId, int shipperId) {
-    Timer.periodic(Duration(seconds: 10), (timer) async {
+  void _startPeriodicTracking() {
+    // Hủy timer cũ nếu có
+    _trackingTimer?.cancel();
+
+    print('⏰ LocationProvider: Bắt đầu timer tracking mỗi 5 giây');
+
+    // Tạo timer mới
+    _trackingTimer = Timer.periodic(Duration(seconds: 5), (timer) async {
       if (!_isTracking) {
+        print('🛑 Timer dừng vì _isTracking = false');
         timer.cancel();
         return;
       }
 
+      print('⏰ LocationProvider: Timer tick - Cập nhật vị trí...');
+
       try {
-        final location = await getCurrentLocation();
+        // Cập nhật vị trí hiện tại
+        await updateCurrentLocation();
 
-        // Lưu vào local
-        await _dbHelper.addTrackingLocation(
-          orderId: orderId,
-          shipperId: shipperId,
-          latitude: location.latitude,
-          longitude: location.longitude,
-        );
+        if (_currentLocation != null &&
+            _currentOrderId != null &&
+            _currentShipperId != null) {
+          print('📍 LocationProvider: Timer - Vị trí mới: $_currentLocation');
 
-        // Gửi lên Firebase
-        await _firebaseTracker.updateShipperLocation(
-          shipperId: shipperId.toString(),
-          location: location,
-          orderId: orderId.toString(),
-        );
+          // Lưu vào local database
+          await _dbHelper.addTrackingLocation(
+            orderId: _currentOrderId!,
+            shipperId: _currentShipperId!,
+            latitude: _currentLocation!.latitude,
+            longitude: _currentLocation!.longitude,
+          );
+
+          // Gửi lên Firebase
+          await _firebaseTracker.updateShipperLocation(
+            shipperId: _currentShipperId!.toString(),
+            location: _currentLocation!,
+            orderId: _currentOrderId!.toString(),
+          );
+
+          print('✅ LocationProvider: Đã cập nhật và thông báo vị trí mới');
+        }
       } catch (e) {
-        print('❌ Lỗi cập nhật tracking: $e');
+        print('⚠️ LocationProvider: Lỗi trong timer tracking: $e');
       }
     });
   }
@@ -254,8 +304,17 @@ class LocationProvider extends ChangeNotifier {
 
   /// Shipper: Dừng tracking
   void stopTracking() {
+    print('🛑 LocationProvider: Dừng tracking');
+
     _isTracking = false;
+    _currentOrderId = null;
+    _currentShipperId = null;
+
+    _trackingTimer?.cancel();
+    _trackingTimer = null;
+
     notifyListeners();
+    print('✅ LocationProvider: Đã dừng tracking');
   }
 
   /// Lấy lịch sử tracking của đơn hàng
@@ -265,22 +324,18 @@ class LocationProvider extends ChangeNotifier {
 
   // ============ UTILITY METHODS ============
 
-  /// Lấy địa điểm phổ biến ở Hà Nội
   List<Address> getPopularHanoiLocations() {
     return _nominatimService.getPopularHanoiLocations();
   }
 
-  /// Kiểm tra địa chỉ có trong Hà Nội không
   bool isAddressInHanoi(Address address) {
     return _nominatimService.isAddressInHanoi(address);
   }
 
-  /// Cập nhật tiền ship theo khoảng cách
   Future<void> updateShippingFeeByDistance(int orderId) async {
     await _nominatimService.updateShippingFeeByDistance(orderId);
   }
 
-  /// Tính tổng tiền đơn hàng (có ship)
   Future<double> calculateOrderTotal(int orderId) async {
     return await _nominatimService.calculateOrderTotal(orderId);
   }
@@ -291,6 +346,12 @@ class LocationProvider extends ChangeNotifier {
     _selectedLocation = null;
     _routePoints.clear();
     _isTracking = false;
+    _currentOrderId = null;
+    _currentShipperId = null;
+
+    _trackingTimer?.cancel();
+    _trackingTimer = null;
+
     notifyListeners();
   }
 
@@ -308,16 +369,15 @@ class LocationProvider extends ChangeNotifier {
     return '${amount.toInt().toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]}.')} đ';
   }
 
-  // ============ PRIVATE METHODS (COPY TỪ NOMINATIM_SERVICE) ============
+  // ============ PRIVATE METHODS ============
 
-  // Copy hàm tính khoảng cách từ nominatim_service.dart
   double _calculateDistance(
     double lat1,
     double lon1,
     double lat2,
     double lon2,
   ) {
-    const R = 6371e3; // Earth's radius in meters
+    const R = 6371e3;
     final phi1 = lat1 * pi / 180;
     final phi2 = lat2 * pi / 180;
     final deltaPhi = (lat2 - lat1) * pi / 180;
@@ -331,14 +391,7 @@ class LocationProvider extends ChangeNotifier {
     return R * c;
   }
 
-  // Copy hàm tính phí ship từ nominatim_service.dart
   double _calculateShippingFee(double distanceMeters) {
-    // Chính sách ship Hà Nội:
-    // - 0-3km: 15,000đ
-    // - 3-5km: 20,000đ
-    // - 5-7km: 25,000đ
-    // - Trên 7km: 30,000đ (giới hạn giao hàng)
-
     if (distanceMeters <= 3000) return 15000.0;
     if (distanceMeters <= 5000) return 20000.0;
     if (distanceMeters <= 7000) return 25000.0;
